@@ -1,0 +1,56 @@
+name: Build and Release arm64emu for Android
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Configurar Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Compilar arm64emu para Android AArch64
+        env:
+          NDK_TOOLCHAIN: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+          API_LEVEL: 24
+        run: |
+          export CC="$NDK_TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
+          
+          # Eliminamos -lpthread si existe en el Makefile (Bionic ya lo incluye en libc)
+          sed -i 's/-lpthread//g' Makefile
+          
+          # Compilamos el objetivo principal (genera build/arm64emu)
+          make -j$(nproc) CC="$CC"
+          
+          # Quitamos símbolos de depuración del binario en build/
+          "$NDK_TOOLCHAIN/llvm-strip" build/arm64emu
+          ls -lh build/arm64emu
+
+      - name: Subir como Artifact (Pestaña Actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64emu-android-aarch64
+          path: build/arm64emu
+
+      - name: Publicar descarga directa en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: "Android AArch64 Build (arm64emu)"
+          prerelease: true
+          make_latest: true
+          files: build/arm64emu
