@@ -7,6 +7,7 @@
  * Structs are marshalled through explicit guest layouts (guest_abi.h) so the
  * same code is correct on ILP32 hosts. */
 #include <dirent.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -1409,6 +1410,68 @@ SYSDEF(openat) {
     return fd < 0 ? host_err() : (u64)fd;
 }
 
+/* ---- the emulator's own notices (machine.h has the contract) ----
+ *
+ * What fd 2 named when the session began, and whether it still names that.
+ * A number stops naming a description only by being closed or replaced, and
+ * starts naming one only by being handed out -- by a dup onto it, or as the
+ * lowest free number, which means 2 was closed first -- so the two routes
+ * below are all there is to watch: a close of 2 turns the notices off, and a
+ * dup onto 2 asks again (a shell restoring the stderr it saved turns them
+ * back on). Every other way to come by number 2 leaves them off, which errs
+ * on the side of the guest's file. One flag for the process, as its table is
+ * one: threads share both, and a fork child copies both. */
+static dev_t notice_dev;
+static ino_t notice_ino;
+static int notice_known;   /* fd 2 was open at startup: its identity is above */
+static int notice_on;      /* ... and fd 2 is still it */
+
+void emu_notice_init(void) {
+    struct stat st;
+    if (fstat(2, &st) != 0) return;   /* started without one: never written */
+    notice_dev = st.st_dev;
+    notice_ino = st.st_ino;
+    notice_known = 1;
+    __atomic_store_n(&notice_on, 1, __ATOMIC_RELAXED);
+}
+
+static void notice_fd_dup(int newfd) {
+    if (newfd != 2 || !notice_known) return;
+    struct stat st;
+    int same = fstat(2, &st) == 0 && st.st_dev == notice_dev &&
+               st.st_ino == notice_ino;
+    __atomic_store_n(&notice_on, same, __ATOMIC_RELAXED);
+}
+
+int emu_notice_on(void) {
+    return __atomic_load_n(&notice_on, __ATOMIC_RELAXED);
+}
+
+void emu_notice(const char *msg, size_t n) {
+    if (!emu_notice_on()) return;
+    int e = errno;
+    (void)!write(2, msg, n);
+    errno = e;
+}
+
+void emu_noticef(const char *fmt, ...) {
+    if (!emu_notice_on()) return;
+    int e = errno;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if ((size_t)n >= sizeof buf) {   /* cut short: still one whole line */
+            n = (int)sizeof buf - 1;
+            buf[n - 1] = '\n';
+        }
+        (void)!write(2, buf, (size_t)n);
+    }
+    errno = e;
+}
+
 /* The two routes by which a descriptor NUMBER starts or stops naming a
  * description, for the classes tracked by number (sys.h). Every dup site
  * goes through the first, every close site through the second: a class left
@@ -1427,6 +1490,7 @@ int fd_track_dup(struct Machine *m, int oldfd, int newfd) {
     }
     mfd_track_dup(oldfd, newfd);
     fdname_dup(oldfd, newfd);   /* opened under the same path (path.c) */
+    notice_fd_dup(newfd);       /* the emulator's notices, above */
     return 0;
 }
 
@@ -1436,6 +1500,7 @@ void fd_track_close(struct Machine *m, int fd) {
     sigfd_unmark_fd(m, fd);
     mfd_track_close(fd);
     fdname_drop(fd);
+    if (fd == 2) __atomic_store_n(&notice_on, 0, __ATOMIC_RELAXED);
 }
 
 SYSDEF(close) {
@@ -1467,6 +1532,7 @@ SYSDEF(read) {
      * EFAULT before any of that -- before a fake netlink socket's reply or a
      * signalfd's record is taken, and before any wait for one; a host file
      * hears of it from the host (XferCut.denied). */
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
     int denied = !guest_access_ok(a1, a2);
     if (denied && (nl_is_fd(c->m, (int)a0) || sigfd_tracked(c->m, (int)a0)))
         return (u64)(s64)-EFAULT;
@@ -1496,6 +1562,7 @@ SYSDEF(write) {
      * `ip` sends its dump requests that way), and the AF_UNIX substitute has no
      * default destination to write to -- it would answer ENOTCONN. */
     if (nl_is_fd(c->m, (int)a0)) return nl_sendto(c, (int)a0, a1, a2);
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
     /* vfs_write's access_ok comes ahead of a seal's EPERM and of whatever a
      * synthesized /proc file makes of the bytes (read, above). */
     int denied = !guest_access_ok(a1, a2);
@@ -1528,6 +1595,7 @@ SYSDEF(readv) {
     if (nl_is_fd(c->m, (int)a0) &&
         nl_maybe_readv(c, (int)a0, a1, (unsigned)a2, &nlret))
         return nlret;
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, -1, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1556,6 +1624,7 @@ SYSDEF(readv) {
 SYSDEF(writev) {
     /* as in write; (unsigned)a2 as in readv above */
     if (nl_is_fd(c->m, (int)a0)) return nl_writev(c, (int)a0, a1, (unsigned)a2);
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1578,6 +1647,7 @@ SYSDEF(writev) {
 }
 
 SYSDEF(pread64) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     size_t len = rw_count(a2);   /* as in read */
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
@@ -1592,6 +1662,7 @@ SYSDEF(pread64) {
 }
 
 SYSDEF(pwrite64) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
     int denied = !guest_access_ok(a1, a2);   /* as in write */
     if (!denied && mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     size_t len = rw_count(a2);   /* as in read */
@@ -1617,6 +1688,7 @@ SYSDEF(pwrite64) {
  * historically didn't declare the wrapper, so issue the raw syscall there with
  * the offset in a single register and pos_h = 0. */
 SYSDEF(preadv2) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }   /* -1 = current pos, as here */
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1636,6 +1708,7 @@ SYSDEF(preadv2) {
 }
 
 SYSDEF(pwritev2) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1667,6 +1740,7 @@ SYSDEF(pwritev2) {
  * position" escape -- the kernel rejects any negative offset with EINVAL --
  * and the host wrapper reproduces that. */
 SYSDEF(preadv) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1680,6 +1754,7 @@ SYSDEF(preadv) {
 }
 
 SYSDEF(pwritev) {
+    { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1697,6 +1772,10 @@ SYSDEF(pwritev) {
 }
 
 SYSDEF(lseek) {
+    /* /proc/<pid>/mem: a position any u64, kept apart from the memfd's own. */
+    { s64 pm;
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_lseek(c, (int)a0, (s64)a1, (u32)a2, &pm)) return (u64)pm; }
     off_t r = lseek((int)a0, (off_t)(s64)a1, (int)a2);
     return r == (off_t)-1 ? host_err() : (u64)r;
 }
@@ -3245,10 +3324,11 @@ SYSDEF(ioctl) {
     if (!e) {
         static u32 warned[32];
         static int nwarned;
+        if (!emu_notice_on()) return (u64)(s64)-ENOTTY;
         for (int i = 0; i < nwarned; i++)
             if (warned[i] == cmd) return (u64)(s64)-ENOTTY;
         if (nwarned < 32) warned[nwarned++] = cmd;
-        fprintf(stderr, "arm64emu: unhandled ioctl 0x%x\n", cmd);
+        emu_noticef("arm64emu: unhandled ioctl 0x%x\n", cmd);
         return (u64)(s64)-ENOTTY;
     }
     if (e->size == 0) {
@@ -4381,6 +4461,9 @@ static void note_resize(CPU *c, int fd, s64 newsize) {
 }
 
 SYSDEF(ftruncate) {
+    { s64 pm;
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_truncate(c, (int)a0, (s64)a1, &pm)) return (u64)pm; }
     if (fd_ro(c->m, (int)a0)) return (u64)(s64)-EROFS;
     if (mfd_ftruncate_denied(c, (int)a0, a1)) return (u64)(s64)-EPERM;
     if (ftruncate((int)a0, (off_t)(s64)a1) < 0) return host_err();
@@ -4681,6 +4764,12 @@ SYSDEF(sendfile) {
         off = (off_t)g;
         offp = &off;
     }
+    /* /proc/<pid>/mem as in_fd: no splice_read to call, and its memfd is no
+     * content of it (sys_procfs.c). */
+    { s64 pm, o = offp ? (s64)off : 0;
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_sendfile(c, (int)a1, (int)a0, offp ? &o : NULL, a3, &pm))
+          return (u64)pm; }
     /* The count is a guest 64-bit size_t, and the host's is 32 bits wide on an
      * ILP32 build: clamp before the cast (rw_count), exactly as do_sendfile
      * clamps it to MAX_RW_COUNT. Cast first and a count at or above 4 GB wraps
@@ -4706,6 +4795,9 @@ SYSDEF(fallocate) {
      * fallocate itself and would otherwise report the seal (EPERM) for an
      * argument pair the kernel never gets far enough to consider. */
     if ((s64)a2 < 0 || (s64)a3 <= 0) return (u64)(s64)-EINVAL;
+    { s64 pm;   /* /proc/<pid>/mem: none of its own, and its memfd untouched */
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_fallocate(c, (int)a0, (int)a1, (s64)a2, (s64)a3, &pm)) return (u64)pm; }
     if (mfd_fallocate_denied(c, (int)a0, (int)a1, a2, a3)) return (u64)(s64)-EPERM;
     if (fallocate((int)a0, (int)a1, (off_t)(s64)a2, (off_t)(s64)a3) < 0)
         return host_err();
@@ -5252,7 +5344,14 @@ SYSDEF(splice) {
      * to the host rather than stub. */
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
     u64 pd;
+    /* The syscall's first answers, whatever the descriptors: nothing to
+     * move, and a flag past SPLICE_F_ALL. */
+    if (!a4) return 0;
+    if ((u32)a5 & ~0xfu) return (u64)(s64)-EINVAL;
     if (procfs_out_denied(c, (int)a2, EINVAL, &pd)) return pd;   /* fd_out */
+    { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_splice(c, (int)a0, (int)a2, a1, a3, a4, &pm)) return (u64)pm; }
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
@@ -5283,6 +5382,9 @@ SYSDEF(copy_file_range) {
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
+    { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
+      if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
+          procfs_mem_copy_range(c, (int)a0, (int)a2, (u32)a5, &pm)) return (u64)pm; }
     /* Clamped before the cast like splice's, and here the kernel does exactly
      * the same thing itself: generic_copy_file_checks caps the count at
      * MAX_RW_COUNT and reports the short copy. */

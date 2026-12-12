@@ -410,7 +410,9 @@ Pass `--no-dev` to disable this passthrough entirely; /dev is then served from
 the rootfs only, so bind your own (e.g. `--bind /dev:/dev`) if you need it.
 
 Many /proc entries are synthesized: maps, cmdline, comm, environ, auxv,
-mounts, mountinfo, mountstats, loadavg, uptime, version, locks. The /proc/stat and
+mounts, mountinfo, mountstats, loadavg, uptime, version, locks, and mem — a
+process's own address space, and a tracee's to its tracer, which is how gdb
+reads and writes its inferior's memory. The /proc/stat and
 /proc/sys/kernel/overflow{u,g}id are synthesized only when they can't be read
 (Android OS primarily). Pass `--no-proc` to disable the synthesis entirely;
 /proc is then served from the rootfs only (bind your own, e.g.
@@ -418,6 +420,17 @@ mounts, mountinfo, mountstats, loadavg, uptime, version, locks. The /proc/stat a
 
 Emulator can't be escaped and guest programs can't see processes running
 on the host.
+
+The emulator's own messages while the guest runs (a host call a sandbox
+refused, an unimplemented system call or ioctl, a guest's fatal fault, ...) go
+to the stderr the session was started with, and only for as long as the guest
+leaves its fd 2 naming that: a guest descriptor *is* the host descriptor of the
+same number, so they would otherwise land in whatever the guest made of fd 2 —
+the file a `2>log` opened, the pipe a `$(...)` reads. A guest that closes or
+replaces its fd 2 hears nothing more from the emulator there (restoring it
+brings the messages back), and a session started with fd 2 closed hears
+nothing at all. What you ask for — `--strace`, the diagnostics below — is
+written to fd 2 as it stands.
 
 #### Host directory bindings
 

@@ -432,8 +432,17 @@ struct Machine {
                                * ftruncate at whatever file opened next. */
         char name[64];        /* the /proc path it was opened as, which its fd
                                * link reads back as ("" if it did not fit) */
+        /* PF_MEM (/proc/<pid>/mem): the address space it was opened on --
+         * `pid`'s registered starttime and image generation then (0: not
+         * known), or none at all, a zombie's (sys_procfs.c). */
+        u64 mm_start;
+        u32 mm_image;
+        u8 mm_none;
     } *pf_fds;
     int pf_fds_count, pf_fds_cap;
+    /* A PF_MEM descriptor was ever opened here: until then the read and
+     * write families do not look for one (sys_procfs.c, procfs_mem_rw). */
+    u8 pf_mem_seen;
 
     /* System V shared-memory attachments held by this process (shmat). The
      * segments themselves live in the IPC broker daemon (proctab.c); this is
@@ -629,6 +638,10 @@ void syscall_dispatch(CPU *c);
  * boundary that has just serviced one of those interruptions. */
 void syscall_restart_internal(CPU *c);
 void syscall_unrewind(CPU *c);
+/* The exit stop held back from a call only the emulator's own signal
+ * interrupted (thread.h, sc_exit_owed), reported ahead of the stop about to
+ * take the thread out of that call after all: pt_stop's first act. */
+void syscall_owed_exit(CPU *c);
 /* One of the four restart codes, which do_signal restarts a call from when
  * no handler runs (thread.h, sc_rcode)? */
 static inline int sc_rcode_restarts(s64 r) {
@@ -865,7 +878,9 @@ int  sig_chld_reaps(struct Machine *m);
 int  sig_chld_reap_emulated(void);
 /* A host syscall the emulator issues knowing a sandbox may refuse it, where
  * the ENOSYS the SIGSYS net answers IS the guest's answer (the pidfd calls,
- * which the Android app filter blocks): no notice when it is trapped. */
+ * which the Android app filter blocks) or selects a fallback (openat2,
+ * statx, the calls glibc tries first: sig_install_sigsys_net): no notice
+ * when it is trapped. */
 void sig_sigsys_expected(int host_nr);
 int  sig_pgrp_session(int pg);   /* session of a process group, -1 if none is found */
 
@@ -1176,6 +1191,35 @@ _Static_assert(EMU_LK_PF < EMU_LK_EST &&
  * the alternative is a wedged process that absorbs the SIGTERM sent to kill it
  * (see 861e759). `site` describes what was about to fork. */
 void emu_fork_check(const char *site);
+
+/* ---- the emulator's own notices -------------------------------------------
+ *
+ * Guest fd == host fd, so the emulator's stderr is the guest's fd 2 -- and a
+ * notice written there lands in whatever the guest has made of it: the file
+ * a `2>log` opened, the pipe a `$(...)` reads, the log a configure check
+ * judges a compiler by. A kernel's own messages never reach a process's
+ * descriptors, and an interposer's stream is its own (proot's is a separate
+ * process's). So what the emulator volunteers while the guest runs -- a host
+ * call a sandbox refused (the SIGSYS net), an unimplemented syscall or
+ * ioctl, a clone flag it cannot honour, a guest's fatal fault -- goes to
+ * fd 2 only while fd 2 still names the file the session was started with
+ * (the terminal, or wherever its caller sent the session's stderr), and is
+ * dropped once the guest has closed or replaced it. Holding a copy of the
+ * original instead would keep a pipe's writer open past the guest's own
+ * close of it: its reader would wait for an EOF that never came. What the
+ * user asks for (--strace, the step diagnostics) and the internal-error
+ * reports an abort follows are written as they always were.
+ *
+ * emu_notice_init takes fd 2's identity (chroot_main, before any guest code
+ * and before the SIGSYS net); fd_track_close / fd_track_dup (sys_file.c)
+ * keep track of number 2 from there. emu_notice_on and emu_notice are
+ * async-signal-safe; emu_noticef formats one line (one write) and is not.
+ * None of them changes errno. A once-only notice asks emu_notice_on before
+ * it spends its once, so a dropped one can still be said later. */
+void emu_notice_init(void);
+int  emu_notice_on(void);
+void emu_notice(const char *msg, size_t n);
+void emu_noticef(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* elf.c: load the image on `fd` (and, when it names one, the interpreter on
  * `interp_fd`, or -1 to open it by path) into the address space and prepare
@@ -1812,6 +1856,12 @@ int  proctab_setgroups_write(s32 pid, int deny, int *err);
 void proctab_mem_publish(const ProcMem *pm);          /* the owner, on change */
 void proctab_mem_seed(int slot, const ProcMem *pm);   /* pre-fork, as seccomp */
 int  proctab_mem_get(s32 pid, ProcMem *out);          /* a reader; 0 = unknown */
+/* The image generation (proctab.c): each exec counts one more before it
+ * registers (elf.c), and the registration publishes it with the starttime,
+ * the pair a /proc/<pid>/mem descriptor knows its address space by. */
+void proctab_image_new(void);
+u32  proctab_image_gen(void);
+int  proctab_image_of(s32 pid, u64 *start, u32 *image);   /* 0: not a live one */
 
 /* The rusage layout the *kernel* fills, which is not always the libc's: a
  * 32-bit host built with 64-bit time_t (-D_TIME_BITS=64 here, and 32-bit musl

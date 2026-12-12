@@ -376,6 +376,28 @@ which the `SVC` then made anew and ran to its timeout — where the kernel,
 whose `SEIZE` interrupts nothing, answers the `INTERRUPT`'s stop with `EINTR`
 (`tests/arm64emu/chroot/ptrace/interrupt_blocked.c`, `tests/arm64emu/chroot/ptrace/attachorder.c`).
 
+**Nor may a tracer see it.** Under `PTRACE_SYSCALL` the interrupted call used
+to show its exit stop, the restart code in x0, and the rewound `SVC` a new
+entry stop: a pair the kernel, which never left the call, does not show.
+`strace` printed `read(...) = ? ERESTARTSYS` and the `read` again for the
+`SIGCHLD` of a child whose parent ignores it — a signal no kernel even sends
+that parent — and a filter that traces the call made a second
+`PTRACE_EVENT_SECCOMP` stop for it. So the dispatcher holds such a call's exit stop back
+(`sc_exit_owed`, `thread.h`), and the rewound `SVC`, with nothing seen since
+(`sc_seen`: no stop published, no trap, no signal the kernel takes), goes on
+with the call it interrupted: no entry stop, no seccomp filter, and the number
+and `orig_x0` it was made with, whatever a tracer did to x8 at its entry stop
+(`sc_resume`, `syscall_dispatch`). Unless a stop comes first — a tracer's
+`INTERRUPT`, a signal its tracer is to see, a group stop: the kernel did leave
+the call then, and its tracer sees the held exit stop ahead of that stop
+(`syscall_owed_exit`, `pt_stop`'s first act) and the restart after it as a call
+made anew. For an `INTERRUPT` the exit stop is paid before the trap is decided
+on (`pt_jobctl_trap`), not by the trap's own stop: on the kernel the exit stop
+is itself the trap that answers the `INTERRUPT` (any trap clears a pending
+`JOBCTL_TRAP_STOP`), so its tracer sees the call's exit with `-ERESTARTSYS`
+and no `PTRACE_EVENT_STOP` after it. Paying it to the trap's stop instead
+reported one trap too many (`tests/arm64emu/chroot/ptrace/syscall_unseen.c`).
+
 The mark itself (`g_sig_selfintr`) is claimed only while a syscall dispatch is
 on the thread (`sig_selfintr`): one of the emulator's own signals handled
 anywhere else — parked in a stop, at the boundary, in guest code —
@@ -1374,8 +1396,8 @@ kernel makes a share: bare `CLONE_VM` (without `CLONE_THREAD` or
 `CLONE_VFORK` — with `CLONE_VFORK` the parent waits and the child's writes are
 carried back, below), `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND` and
 `CLONE_PARENT` without `CLONE_THREAD`. The child proceeds as a fork and the
-process is told once, on stderr, which flags it did not get — the way an
-unimplemented syscall is reported — rather than refused (qemu-user's answer,
+process is told once, on the session's stderr, which flags it did not get — the
+way an unimplemented syscall is reported — rather than refused (qemu-user's answer,
 which would break the `CLONE_FILES` child that only execs). LinuxThreads is the
 program that wanted these; nothing current does. An exit signal other than
 `SIGCHLD` is kept instead (*Clone children, and pidfds*, below).
@@ -1742,6 +1764,16 @@ requests about itself**, the same way it already mediates every other syscall:
   (a monitor that reads `ESRCH` as "exited, no memory" showed a live process
   with an empty command line). A partial transfer stops at the first unmapped remote page and
   returns the byte count, matching the kernel.
+- `PEEK` and `POKE` move their word as the kernel's `ptrace_access_vm` does,
+  with `FOLL_FORCE` (`copy_{from,to}_guest_force`): a `PROT_NONE` page reads,
+  a read-only private one takes the write (a software breakpoint in code, the
+  JIT's blocks over it dropped), the hole under a stack grows to meet either,
+  and a shared mapping's protection holds. The same forced access, chunked
+  like `READ`/`WRITE` (`FREAD`/`FWRITE`), backs a tracer's
+  **`/proc/<pid>/mem`** (`ptrace_mem_block`; [syscalls.md](syscalls.md), the
+  synthesized `/proc`): the file is the process's, so any thread of it the
+  caller traces that is parked at a stop serves it, the leader by preference,
+  and with none parked the transfer is `EIO`.
 - The two iovecs are imported **in `process_vm_rw`'s order, and not the same
   way**, which is observable. The local one reaches `import_iovec`'s `unsigned
   nr_segs`, so the guest's 64-bit count is truncated there — `1<<32` segments
@@ -2535,7 +2567,9 @@ privileged tracer — `EPERM` otherwise; any other bit is `EINVAL`, and `EIO` on
 `SEIZE`, as the kernel answers: `tests/arm64emu/chroot/ptrace/options.c`),
 `CONT`/`SYSCALL`/`SINGLESTEP`/`DETACH`/`KILL`,
 `GETREGSET`/`SETREGSET`, `PEEKTEXT`/`PEEKDATA`, `POKETEXT`/`POKEDATA`
-(writable *and* read-only code pages — software breakpoints),
+(writable *and* read-only code pages — software breakpoints — and `PROT_NONE`
+ones, `FOLL_FORCE`), a tracee's `/proc/<pid>/mem` (gdb's way into its
+inferior's memory, above),
 `GETSIGINFO`/`SETSIGINFO` (each stop's own, above), `GETEVENTMSG`, `LISTEN`,
 `GET_SYSCALL_INFO`, and the syscall /
 signal / group / synchronous-fault / execve / fork-clone-thread / attach /
