@@ -532,9 +532,12 @@ static int sigsys_syscall(struct cng_ucontext *uc, long nr) {
         unsigned long fl = (unsigned long)r[0];
         if ((fl & CNG_CLONE_VM) && !(fl & CNG_CLONE_VFORK)) {
             unsigned char fp[528];
+            int ev = 0;
             cng_frame_fpsimd(uc, fp);
             r[0] = (unsigned long long)cng_thread_clone(
-                ur, fp, uc->uc_sigmask.sig[0], cng_guest_tp());
+                ur, fp, uc->uc_sigmask.sig[0], cng_guest_tp(), &ev);
+            /* A thread the tracer follows: its event, the tid in x0. */
+            cng_pt_report_thread(ur, ev, (long)r[0]);
             return 1;
         }
         cng_clone_convert(ur);
@@ -708,9 +711,14 @@ extern long cng_run_on_stack(void *newsp, void *fn, void *a0, void *a1);
 
 #define CNG_SCR_N  256
 #define CNG_SCR_SZ (256 * 1024)
+/* The top of the stack, kept for the handler's entry (cng_hentry_stack): `hi`,
+ * where a dispatch starts, is below it. */
+#define CNG_SCR_ENTRY 4096
 static struct {
     long tid;
     unsigned long lo, hi;
+    /* The stack is in use: by a trap's handler, from its entry until that is
+     * back off it, or by a dispatch bounced to guest context. */
     int busy;
     /* The signal frame the dispatcher on this stack is running for. Its
      * uc_sigmask is the guest's own mask — the one sigreturn will restore —
@@ -816,7 +824,8 @@ static int scr_map(unsigned i) {
         return -1;
     }
     cng_scr[i].lo = (unsigned long)base;
-    __atomic_store_n(&cng_scr[i].hi, ((unsigned long)base + CNG_SCR_SZ) & ~15UL,
+    __atomic_store_n(&cng_scr[i].hi,
+                     ((unsigned long)base + CNG_SCR_SZ - CNG_SCR_ENTRY) & ~15UL,
                      __ATOMIC_RELEASE);
     return 0;
 }
@@ -931,6 +940,76 @@ static int cng_scratch_slot(long tid) {
         return (int)i;
     }
     return -1;
+}
+
+/* Does the interrupted context have an alternate stack that is still armed, so
+ * that a nested signal's frame goes to its top as soon as sp is off it
+ * (scr_run)? The flags are what the kernel saved in the frame. */
+static inline __attribute__((always_inline)) int
+scr_alt_armed(const struct cng_ucontext *uc) {
+    int fl = uc->uc_stack.ss_flags;
+    return uc->uc_stack.ss_size && !(fl & CNG_SS_DISABLE) &&
+           !(fl & CNG_SS_AUTODISARM);
+}
+
+/* The stack a trap's handler is entered on (hentry.S): the top of this
+ * thread's scratch stack, marked in use, or none -- {0, 0} -- where the thread
+ * has no slot yet or the stack is taken, and the handler stays where the
+ * kernel put it. It stays there too with an alternate stack of the guest's
+ * still armed: leaving that one takes SIGSYS blocked until it is disarmed
+ * (scr_run), and the frame is then on it, where there is room.
+ *
+ * The kernel's frame goes onto the guest's stack, where the guest has no
+ * alternate one, and there is nothing to be done about its 4.7 KiB. What the
+ * handler ran on before it moved to the scratch stack went below that, 368
+ * bytes of it, and they were one too many: musl's posix_spawn gives its child
+ * 5120 bytes, with the child's arguments under them, and the exec it ends in
+ * found its path written over ("cannot execute 'cc1': posix_spawn: Bad
+ * address", every compile on an Alpine guest).
+ *
+ * So nothing may be put on the stack here either: this is a leaf, its system
+ * call its own rather than the gate's, and it calls nothing. It runs on the
+ * guest's thread pointer, like cng_hentry_ctx. The flag is the one that says a
+ * dispatch holds the stack, since a frame nested in the entry's lands at the
+ * stack's dispatch end: whoever comes second goes elsewhere (sigsys_handler).
+ * The entry clears it once it is off the stack again. */
+struct cng_estk {
+    unsigned long top;
+    int *busy;
+};
+__attribute__((noinline)) struct cng_estk
+cng_hentry_stack(const struct cng_ucontext *uc) {
+    struct cng_estk none = {0, 0};
+    if (cng_g_scratch_none || scr_alt_armed(uc))
+        return none;
+    register long x8 __asm__("x8") = __NR_gettid;
+    register long tid __asm__("x0");
+    __asm__ volatile("svc #0" : "=r"(tid) : "r"(x8) : "memory", "cc");
+    unsigned h = (unsigned)((unsigned long)tid * 2654435761u) % CNG_SCR_N;
+    for (unsigned k = 0; k < CNG_SCR_N; k++) {
+        unsigned i = (h + k) % CNG_SCR_N;
+        long t = __atomic_load_n(&cng_scr[i].tid, __ATOMIC_ACQUIRE);
+        if (t == 0)
+            break;
+        if (t != tid)
+            continue;
+        unsigned long hi = __atomic_load_n(&cng_scr[i].hi, __ATOMIC_ACQUIRE);
+        if (!hi || cng_scr[i].busy)
+            break;
+        /* Before the stack is stepped onto: a SIGSYS that comes in between
+         * finds it taken, and one that came in before this is over. */
+        __atomic_store_n(&cng_scr[i].busy, 1, __ATOMIC_RELAXED);
+        struct cng_estk e = {hi + CNG_SCR_ENTRY, &cng_scr[i].busy};
+        return e;
+    }
+    return none;
+}
+
+/* Is this handler the one that was entered on slot `i`'s stack? One nested in
+ * it runs below, where the kernel put its frame. */
+static int scr_entered(int i) {
+    unsigned long sp = (unsigned long)__builtin_frame_address(0);
+    return sp >= cng_scr[i].hi && sp < cng_scr[i].hi + CNG_SCR_ENTRY;
 }
 
 static unsigned long scr_temp(void);
@@ -1102,9 +1181,7 @@ static void scr_enter(void *cv, void *unused) {
 static void scr_run(unsigned long top, void (*fn)(void *, void *),
                     struct cng_ucontext *uc, void *a1) {
     struct scr_call c = {fn, uc, a1, 0};
-    int fl = uc->uc_stack.ss_flags;
-    if (uc->uc_stack.ss_size && !(fl & CNG_SS_DISABLE) &&
-        !(fl & CNG_SS_AUTODISARM)) {
+    if (scr_alt_armed(uc)) {
         unsigned long sys = 1UL << (CNG_SIGSYS - 1);
         c.disarm = 1;
         CNG_SYS(__NR_rt_sigprocmask, 0 /*SIG_BLOCK*/, (long)&sys, 0, sizeof sys,
@@ -1350,7 +1427,37 @@ static void kick_on_scratch(void *ucv, void *direct) {
     cng_pt_sigsys_kick((struct cng_ucontext *)ucv, direct != 0);
 }
 
+/* The process that forked last, by pid (cng_sig_fork_begin), and 0 in a
+ * fork child once its hooks have run (cng_sig_fork_end). A fork child comes
+ * back from the kernel inside the host libc's fork() -- or the raw clone --
+ * with the parent's tables, before anything of its own has run, and a
+ * request taken there is undone by those hooks: an attach carried by SIGSYS
+ * was adopted on the child's first instruction, and cng_pt_fork_child then
+ * cleared the per-task table it lived in, its flag consumed, so the tracee
+ * ran on untraced (one SEIZE in thirty, right after a fork, on a Pixel 5).
+ * Set before every fork and never cleared by the parent: another thread of
+ * it may be forking meanwhile, and the parent is told from its child by the
+ * pid alone. */
+static int g_fork_owner;
+
+void cng_sig_fork_begin(void) {
+    __atomic_store_n(&g_fork_owner, (int)sys_getpid(), __ATOMIC_RELAXED);
+}
+
+void cng_sig_fork_end(void) { __atomic_store_n(&g_fork_owner, 0, __ATOMIC_RELAXED); }
+
+static int fork_hooks_owed(void) {
+    int f = __atomic_load_n(&g_fork_owner, __ATOMIC_RELAXED);
+    return f > 0 && f != (int)sys_getpid();
+}
+
 static void sigsys_kick(struct cng_ucontext *uc) {
+    /* A fork child its hooks have yet to make one: left, and no slot looked
+     * up -- under its new tid that is a fresh one, before cng_sig_fork_child
+     * hands it the forking thread's. The kick the request came with is
+     * pending behind the fork's mask, and lands once the guest's is back. */
+    if (fork_hooks_owed())
+        return;
     int i = cng_scratch_slot(sys_gettid());
     unsigned long pc = (unsigned long)uc->uc_mcontext.pc;
     /* Left for later: inside a dispatch this handler is making, inside the
@@ -1444,7 +1551,8 @@ static void sigsys_handler(int sig, cng_siginfo_t *si, void *ucv) {
     }
     long tid = sys_gettid();
     int i = cng_scratch_slot(tid);
-    if (i < 0 || cng_scr[i].busy) {
+    int entered = i >= 0 && scr_entered(i);
+    if (i < 0 || (cng_scr[i].busy && !entered)) {
         unsigned long base = scr_temp();
         if (!base) {
             if (fn == sigsys_on_scratch)
@@ -1469,7 +1577,8 @@ static void sigsys_handler(int sig, cng_siginfo_t *si, void *ucv) {
         scr_note_back(i, (struct cng_ucontext *)ucv);
     }
     cng_scr[i].uc = 0;
-    cng_scr[i].busy = 0;
+    if (!entered) /* else the entry's to clear, once it is off the stack */
+        cng_scr[i].busy = 0;
 }
 
 /* A dispatch bounced to guest context reaches the path dispatcher from an
@@ -1854,12 +1963,11 @@ int cng_install_monitor(struct cng_fs *fs) {
      * it ever traces anything: it is how a tracer reaches a running task
      * (PTRACE_ATTACH), and how a process is told its child asked to be traced. */
     cng_pt_sig_install_kick();
-    /* Measure which syscalls Android blocks (before our own filter is active)
-     * so dispatch emulates them rather than trapping on a re-issue. */
-    cng_probe_blocked();
-    /* ...and settle which guest-pointer probe this host supports, here rather
-     * than on the first trapped syscall: the question is itself a syscall, and
-     * asking it from inside the handler would need nested SIGSYS delivery. */
+    /* Which syscalls Android blocks is measured already (run.c, before the
+     * first lookup). Settle which guest-pointer probe this host supports, here
+     * rather than on the first trapped syscall: the question is itself a
+     * syscall, and asking it from inside the handler would need nested SIGSYS
+     * delivery. */
     cng_uaccess_probe_setup();
     int r = cng_install_seccomp();
     /* NO_NEW_PRIVS is now set; on Android that can revoke anon executable memory,

@@ -225,4 +225,68 @@ if guest_xlate_ready ":ro binds" &&
         done
     done
 fi
+
+# A rename and a link with one name under a :ro bind, or both: the mount is
+# asked about last, after the flags, the old name and the new one's directory,
+# and one name alone under it is another mount's, EXDEV. The emulator tier's
+# fixture, its answers a kernel's.
+if guest_xlate_ready "two names and a :ro bind" &&
+    guest_cc_report "$V/root/roorder" tests/arm64emu/chroot/fixtures/roorder.c; then
+    for _o in "" -l -u; do
+        rm -rf "$V/rb" "$V/root/rw"; mkdir "$V/rb" "$V/root/rw"
+        printf 'RO-DATA' >"$V/rb/f"
+        # shellcheck disable=SC2086  # $_o is an option or nothing
+        out=$(vp $_o -b "$V/rb:/rb:ro" "$V/root" /roorder /rb /rw)
+        check "two names, one or both under a :ro bind${_o:+ ($_o)}" "rows=250 bad=0" "$out"
+        check "...and the bind is as it was${_o:+ ($_o)}" "f RO-DATA" \
+            "$(ls "$V/rb") $(cat "$V/rb/f")"
+    done
+fi
+
+# The calls with one name, the name under a :ro bind or leading there. The
+# mount was asked about as soon as the name was resolved, so an O_CREAT open of
+# a file that is there -- a lock file's -- was EROFS, and so was every name that
+# is not there, is taken, is a directory or cannot be reached; and an AF_UNIX
+# bind made its socket in the :ro directory. The emulator tier's fixture again,
+# which makes the tree itself, through a bind that may be written.
+if guest_xlate_ready "one name and a :ro bind" &&
+    guest_cc_report "$V/root/roname" tests/arm64emu/chroot/fixtures/roname.c; then
+    for _o in "" -l -u walk; do
+        [ -d "$V/rb" ] && chmod -R u+rwx "$V/rb"
+        rm -rf "$V/rb" "$V/root/rw"; mkdir "$V/rb" "$V/root/rw"
+        out=$(vp -b "$V/rb:/rb" "$V/root" /roname /rb /rw setup)
+        check "a tree to bind :ro is made${_o:+ ($_o)}" "tree=ok" "$out"
+        was=$(ls -lR "$V/rb" 2>/dev/null; cat "$V/rb/f")
+        case $_o in
+        walk) out=$(ARM64EMU_PATHFAST_OFF=1 vp -b "$V/rb:/rb:ro" "$V/root" /roname /rb /rw) ;;
+        # shellcheck disable=SC2086  # $_o is an option or nothing
+        *) out=$(vp $_o -b "$V/rb:/rb:ro" "$V/root" /roname /rb /rw) ;;
+        esac
+        check "one name, under a :ro bind or leading there${_o:+ ($_o)}" \
+            "calls=2706 bad=0" "$out"
+        check "...and the bind is as it was${_o:+ ($_o)}" "$was" \
+            "$(ls -lR "$V/rb" 2>/dev/null; cat "$V/rb/f")"
+    done
+    chmod -R u+rwx "$V/rb"
+fi
+
+# A mount point is not to be removed, renamed or replaced (EBUSY). What the
+# walk makes of one is the root of the bind, to the host a directory like any
+# other: rmdir removed it, outside the rootfs, and rename moved it in.
+if guest_xlate_ready "a mount point stays" &&
+    guest_cc_report "$V/root/mountpoint" tests/arm64emu/chroot/fixtures/mountpoint.c; then
+    for _o in "" -l -u; do
+        rm -rf "$V/mp" "$V/root/mp"
+        mkdir -p "$V/mp/rw" "$V/mp/ro/sub" "$V/mp/ro/d" "$V/mp/sub" "$V/root/mp/rw" "$V/root/mp/ro"
+        printf 'FB-DATA\n' >"$V/mp/fb"; : >"$V/root/mp/fb"
+        # shellcheck disable=SC2086  # $_o is an option or nothing
+        out=$(vp $_o -b "$V/mp/rw:/mp/rw" -b "$V/mp/ro:/mp/ro:ro" -b "$V/mp/sub:/mp/ro/sub" \
+            -b "$V/mp/fb:/mp/fb" "$V/root" /mountpoint /mp)
+        check "a mount point is not removed, renamed or replaced${_o:+ ($_o)}" \
+            "rows=67 bad=0" "$out"
+        check "...and what is mounted is where it was${_o:+ ($_o)}" \
+            "fb ro ro/d ro/sub rw sub FB-DATA" \
+            "$(cd "$V/mp" && find . ! -name . | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' ')$(cat "$V/mp/fb" 2>/dev/null)"
+    done
+fi
 rm -rf "$V"

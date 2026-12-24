@@ -4,10 +4,11 @@
  * 32-bit, ROR on add/sub, extended-register imm3>4, sf=0 widening
  * multiplies, SIMD&FP Q-form with size!=0, SIMD&FP forms in the LDTR/STTR
  * space) plus reserved AdvSIMD-copy imm5/imm4/Q combinations (gated in both
- * the interpreter and the JIT frontend) and the sizes the AdvSIMD
- * three-different group does not allocate. Each probe prints "sigill" or
- * "ran"; qemu is the oracle, so a divergence in either direction — an
- * encoding we still accept, or one we over-tightened — shows as a diff. */
+ * the interpreter and the JIT frontend), the sizes the AdvSIMD
+ * three-different group does not allocate, CASP's odd registers, and CAS and
+ * CASP with bits 14:10 not all ones. Each probe prints "sigill" or "ran"; qemu is the oracle, so a divergence in
+ * either direction — an encoding we still accept, or one we over-tightened —
+ * shows as a diff. */
 #include <stdio.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -128,7 +129,41 @@ int main(void) {
     PROBE("ldclr v=1",           0xFC221020);
     PROBE("ldapr v=1",           0xFC3FC020);
 
+    /* ---- unallocated: CASP with an odd register ----
+     * Each pair is named by its even register. Rs==31 was the bad one: its
+     * second register was the 33rd of 31, PSTATE's place in the emulator's
+     * CPU, which the compare read and the old value was written to. */
+    PROBE("casp x, Rs=31",       0x483F7C22);
+    PROBE("casp x, Rt=31",       0x48207C3F);
+    PROBE("casp x, Rs=1",        0x48217C22);
+    PROBE("casp x, Rt=1",        0x48207C21);
+    PROBE("casp w, Rs=31",       0x083F7C22);
+    PROBE("casp w, Rt=31",       0x08207C3F);
+    PROBE("caspal x, Rs=31",     0x487FFC22);
+
+    /* ---- unallocated: CAS and CASP with bits 14:10 not all ones ----
+     * An LDXP/STXP's Rt2 is there. The JIT frontend inlines CAS, so it gates
+     * this as well as the decoder. */
+    PROBE("cas x, Rt2=0",        0xC8A20020);
+    PROBE("cas x, Rt2=30",       0xC8A27820);
+    PROBE("cas x, Rt2=15",       0xC8A23C20);
+    PROBE("casal x, Rt2=0",      0xC8E28020);
+    PROBE("cas w, Rt2=0",        0x88A20020);
+    PROBE("cash, Rt2=0",         0x48A20020);
+    PROBE("casb, Rt2=0",         0x08A20020);
+    PROBE("casp x, Rt2=0",       0x48200022);
+    PROBE("casp x, Rt2=30",      0x48207822);
+    PROBE("casp w, Rt2=0",       0x08200022);
+
     /* ---- valid boundary neighbors: must execute ---- */
+    PROBE("casp x0, x1, x2, x3, [x1]",   0x48207C22);
+    PROBE("casp w0, w1, w2, w3, [x1]",   0x08207C22);
+    PROBE("casp x0, x1, x30, xzr, [x1]", 0x48207C3E);  /* the last even one */
+    PROBE("cas x2, x0, [x1]",    0xC8A27C20);
+    PROBE("casal x2, x0, [x1]",  0xC8E2FC20);
+    PROBE("cas w2, w0, [x1]",    0x88A27C20);
+    PROBE("cash w2, w0, [x1]",   0x48A27C20);
+    PROBE("casb w2, w0, [x1]",   0x08A27C20);
     PROBE("ldadd x2, x0, [x1]",  0xF8220020);  /* the V=0 originals */
     PROBE("swp x2, x0, [x1]",    0xF8228020);
     PROBE("ldapr x0, [x1]",      0xF8BFC020);

@@ -137,6 +137,15 @@ is not the oracle for most, so the expected block is a native run's):
   classic command answers `ENOTTY` itself for a descriptor that is no terminal.
   `ARM64EMU_TERMIOS2_FORCE_DENY` forces the tier on any host, and the suite runs
   `termios2` over it (`(denied tier)`), a rate set through the master included.
+- `TCSETSF` (`tcsetattr` with `TCSAFLUSH`, which every password prompt asks
+  for; `tc_setsf_refused`, `sys_file.c`): Android 8's policy lets `TCSETS`,
+  `TCSETSW` and `TCFLSH` through on a pty and refuses this one with `EACCES`,
+  and `TCSETSF2` above falls back to it. On a descriptor `TCGETS` shows to be
+  a terminal it is served as `TCFLSH(TCIFLUSH)` and then `TCSETSW` -- a pty
+  slave has no output queue for `TCSETSF` to wait on -- and the refusal is
+  remembered once the pair has worked. `ARM64EMU_TCSETSF_FORCE_DENY` forces it
+  on any host (the knob the native tier has too); the suite runs `tcsetsf` over
+  it, and `termios2` with both knobs (`(Android 8 tier)`).
 - `TIOCGSID` (`tcgetsid(3)`; `tty_tiocgsid`, `sys_file.c`) is served the same
   way, for the same reason: Android's SELinux policy answers `EACCES` to it on
   a pty slave and on a pipe (the ptmx master it allows), where a kernel gives
@@ -273,7 +282,12 @@ present 64-bit `off_t`/`time_t`, collapsing most conversions to field copies.
   composed from the typed `F_GETOWN_EX` answer as `f_getown` composes it —
   pid, or `-pgid` for a group — because the scalar forward treated every
   negative return as an error and reported a stale errno for every
-  group-owned descriptor (`tests/arm64emu/chroot/fixtures/peerpid.c`).
+  group-owned descriptor (`tests/arm64emu/chroot/fixtures/peerpid.c`). An owner
+  of no task reads its type differently by kernel: one never set is
+  `{F_OWNER_TID, 0}` from 4.19 on and `{F_OWNER_PID, 0}` on 3.18; where a
+  pipe of the emulator's own reads the old way (`owner_zero_swapped`), the two types
+  are swapped wherever the pid is 0, in both directions, so the guest sees the
+  later kernel's.
 - *An optval is not always opaque bytes.* `setsockopt` passes most option
   buffers through unchanged, but `SO_ATTACH_FILTER`/`SO_ATTACH_REUSEPORT_CBPF`
   take a `struct sock_fprog` whose second field is a **pointer** to the
@@ -492,7 +506,11 @@ containment.) `path_resolve` walks the guest path
   out, so the component has to be there and has to be a directory.
   `stat("/nope/..")` is `ENOENT`, `stat("/etc/passwd/..")` is `ENOTDIR`, and
   `open("/nope/../etc/passwd")` fails, where the walk used to cancel the
-  component without looking at it and answer 0 for all three. The one exemption
+  component without looking at it and answer 0 for all three. It has to be one
+  the caller may search, too, `..` being a name looked up in it, and so has the
+  directory of a final `.`: `EACCES`, which the directory itself is asked for
+  (`dir_passable`). All of it holds for a symlink's target as for the name the
+  guest wrote (`tests/arm64emu/chroot/c/wayto.c`). The one exemption
   is the directory the walk starts in (the cwd, or the dirfd's directory): a
   kernel climbs out of it through its dentry's parent whether or not it still
   exists, so `../x` from a directory since removed is still `x`
@@ -504,8 +522,14 @@ containment.) `path_resolve` walks the guest path
   component, so without this `"file/"` resolved to `"file"` and `open`, `stat`
   and even `unlink` all went through where the kernel answers `ENOTDIR`. A
   missing path stays missing so `mkdir("d/")` still works, except that a caller
-  about to create the file gets `EISDIR`. A trailing slash also forces a final
-  symlink to be followed even for callers that asked not to.
+  about to create the file gets `EISDIR`, once the directory it is in is found.
+  A trailing slash also forces a final symlink to be followed even for callers
+  that asked not to — but not for a name to be made, removed or renamed, which
+  the kernel never looks up for them (`PATH_CREATE_NAME`): the host is handed
+  the name with its slash and answers `EEXIST` for a `mkdir("dangling/")`,
+  `ENOENT` for a bind of `new/` and `ENOTDIR` for `rmdir("link/")`, which,
+  followed, removed the directory behind the link
+  (`tests/arm64emu/chroot/c/lastname.c`);
 - a final `.` or `..`, or the root itself, is **no name**, and the walk folds
   it into the directory it names — which the kernel never hands a call: its
   parent lookup reports the kind (`LAST_DOT`, `LAST_DOTDOT`, `LAST_ROOT`) and
@@ -594,7 +618,15 @@ resolver and the kernel answer as they answer the closed number
 data is read, so an `SCM_RIGHTS` number that is not open goes to the host as
 -1 in a message with a destination (`cmsg_g2h`): the host sent our directory
 in its place. `tests/arm64emu/chroot/c/closednum.c` asks both, as does the
-native tier's suite (M26), whose pins do the same.
+native tier's suite (M26), whose pins do the same. `linkat` looks its old name
+up whole before it goes to the new one's directory, and the pin holds only the
+old one's directory, so a new name that cannot be pinned has the old one looked
+for first: ENOENT for a missing one, whatever is wrong with the new
+(`tests/arm64emu/chroot/c/nameorder.c`). And a final component longer than
+the filesystem takes is left for the host to refuse, when its turn comes. A
+`:ro` bind is asked about last, `EROFS` for a rename with both names under it
+and `EXDEV` with one, which is then on another mount than the other
+(`tests/arm64emu/chroot/fixtures/roorder.c`).
 
 ### Resolving optimistically
 
@@ -704,11 +736,13 @@ kinds differ in one rule, the last below:
   and `dup3` hold a guard from their check of the number until the host is
   done, and a move holds both exclusively.
   `tests/arm64emu/chroot/fixtures/heldfd.c` puts a descriptor at every number
-  from 64 to 4200 with the limit raised twice beneath it and a thread resolving
-  paths meanwhile, asks `/proc`, `fcntl`, `fstat`, `fchdir`, `openat` and
-  `close` about every number it did not open, and then fills the table one
-  number at a time to its limit, each `dup`, `pipe` and `open` owed exactly the
-  lowest number free.
+  from 64 to 4200 (where the hard limit is lower, as far as it allows less
+  16: a guest that takes its limit to the ceiling is the case the next
+  section leaves a descriptor tighter) with the limit raised twice beneath it
+  and a thread resolving paths meanwhile, asks `/proc`, `fcntl`, `fstat`,
+  `fchdir`, `openat` and `close` about every number it did not open, and then
+  fills the table one number at a time to its limit, each `dup`, `pipe` and
+  `open` owed exactly the lowest number free.
 - **A binding's directory is given up, not moved.** Its number is spelled in the
   address the kernel keeps for the socket, so it cannot change. The bindings
   sit in a band from where the rootfs would (lower, where the host's own limit
@@ -1038,7 +1072,21 @@ reference to the *mount*, not to the file — so a plain read-only open was
 otherwise enough to change the host file's metadata through a read-only bind.
 The `fchownat` hole was the quiet one: under `--fake-id`, `chattr_result` turns
 the host's own `EPERM` into a reported success, so the guest was told the change
-had taken effect).
+had taken effect). `access(W_OK)` answers `EROFS` there too, once the file's
+mode has been asked, but for a FIFO, a socket or a device, which is not on the
+mount; and the socket file an `AF_UNIX` `bind` makes is a name made like any
+other (`EADDRINUSE` for one that is taken).
+
+`EROFS` comes late. What is wrong with the flags is said first, then with the
+way to the name, then with what is there: a missing name is `ENOENT` to all but
+a call that would make it, a directory is `EISDIR` to a writable open and to
+`truncate`, a file whose mode does not allow the open is `EACCES`, and a name
+that is to be made and has a slash after it is `ENOENT` to all but `mkdir`.
+Only removing a name asks about the mount before it looks for the name, though
+not before it has found the directory. `ro_open` and `ro_create_err` hold that
+order for the calls that have one of their own, `ro_refusal` for the others;
+`tests/arm64emu/chroot/fixtures/roname.c` has a kernel's answers for 66 calls
+about 41 names.
 
 The model behind that is the kernel's: a read-only mount is judged at every
 *name* (`mnt_want_write` at open, create, unlink, rename, link, chmod, chown,
@@ -1084,10 +1132,11 @@ guest could still *obtain* a writable descriptor, or a writable alias, under a
   drops the create and the open proceeds read-only, so a kernel admits
   `open(existing, O_RDONLY|O_CREAT)` on a read-only mount, answers `O_EXCL`
   with `EEXIST` and a directory with `EISDIR`, and refuses only the create it
-  would have had to do. `openat` matches that without trusting a look before
-  the open: the host is never handed `O_CREAT` under a `:ro` bind, so a name
-  that has gone missing answers `ENOENT`, reported as the `EROFS` of the
-  create.
+  would have had to do -- and nothing at all of a FIFO, a socket or a device,
+  which a read-only mount lets be written. `openat` matches that without
+  trusting a look before the open: the host is never handed `O_CREAT` under a
+  `:ro` bind, so a name that has gone missing answers `ENOENT`, reported as the
+  `EROFS` of the create.
 - **A create on a name that exists** (`mkdir`, `mknod`, `symlink`, and the new
   name of a `link`) is `EEXIST`, not `EROFS`: `filename_create` looks the name
   up before it gives up on the mount ("don't fail immediately if it's r/o, at
@@ -1141,8 +1190,24 @@ same table, because no sandbox helper gets off the ground without them:
   `umount` — without any privilege. A `mode=` option is honored. The backing
   directories live under one per-invocation session directory (first writable of
   `/dev/shm`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, `/data/local/tmp`, `/tmp`) which the
-  session's root process removes when it exits; a session killed before it could
-  clean up is swept by the next invocation that finds its root pid gone.
+  last process of the session removes as it ends; what a session killed before
+  that left is swept by the next invocation.
+
+  Which process is the last, and whether a session is over, is known by a lock
+  that all its processes hold together (`path.c`, "how long a tmpfs lasts"): one
+  byte of `/dev/zero`, taken before the first fork as an open-file-description
+  lock and kept by a mapping of the file instead of a descriptor, so that a
+  `fork` passes it on and the kernel drops it with the last process, a `SIGKILL`
+  included. The first process alone would not do: a daemon it leaves behind goes
+  on using the mount. The directory's name,
+  `arm64emu-tmpfs.<uid>.<root pid>.<offset>.<device>`, tells other sessions which
+  byte to ask about, and on which `/dev/zero`: one made under another `/dev` (a
+  container's that shares `/dev/shm`) is left alone. A host without such locks
+  (before 3.15) goes by the first process after all, and leaves the directory for
+  the next start; `ARM64EMU_TMPFS_FORCE_OLD=1` selects that tier. The name used to
+  hold a number that was meant for the first process's pid and was none: every
+  start deleted the files of every other session's tmpfs, in use or not, and no
+  session removed its own (`tests/arm64emu/chroot/fixtures/tmpfslife.c`).
 - **`proc`** and **`devpts`** bind the corresponding passthrough zone at the
   requested point, since the guest's `/proc` and `/dev/pts` already exist — the
   synthesized `/proc` files and magic links keep working under the new name
@@ -1236,12 +1301,18 @@ copy of the table (`bindtab_unshare`) that its own fork children keep sharing, s
 a sandbox's mounts and re-rooting stay invisible to the rest of the session.
 Each mount records its position in a session-wide stack, so two mounts at one
 point resolve to the topmost and `umount` uncovers the one underneath — which is
-what makes `pivot_root`'s idiom below work. The model has no real mounts, so two caveats stand: a
-bind mountpoint is not protected from `rmdir`, and reverse mapping (`getcwd`,
-`/proc/self/fd/N`) of a source that shares a host inode with another path prefers
-the bind view — an inherent limit of prefix-based reverse mapping, already true
-of CLI binds, and softened for descriptors by *the name a descriptor was opened
-under* (below).
+what makes `pivot_root`'s idiom below work. The model has no real mounts, so
+what a mount does to the names around it is the emulator's to say. A mount point
+cannot be removed, renamed or replaced: the name resolves to the root of the
+mount, to the host an ordinary directory, and `rmdir` of a mount point removed
+the directory that was bound there, outside the rootfs. `path_mount_point` tells
+such a name, and `unlinkat` and the renames answer `EBUSY` in the kernel's
+order, where the mount asked about is the one the name is *in*
+(`tests/arm64emu/chroot/fixtures/mountpoint.c`). One caveat stands: reverse
+mapping (`getcwd`, `/proc/self/fd/N`) of a source that shares a host inode with
+another path prefers the bind view — an inherent limit of prefix-based reverse
+mapping, already true of CLI binds, and softened for descriptors by *the name a
+descriptor was opened under* (below).
 
 **`chroot(2)`** (`sys_chroot`) re-roots the guest into a subtree. It stores the
 resolved, canonical, namespace-absolute target in `m->chroot_base`, and
@@ -1931,7 +2002,13 @@ then make the consequences the caller depends on true:
   the plain one: left unrecognized they fell through to the host files, handing
   the guest the emulator's own binary path, host cwd and full command line.
   Everything served this way is per-process, which is why a thread's own task
-  directory can be answered from the same `Machine`. And
+  directory can be answered from the same `Machine`. Removing a name from a
+  process's own directories — `/proc/<pid>`, a thread's `task/<tid>`, and the
+  `fd` directory of either — is `EPERM` from 4.19 on, whoever asks, and
+  `EACCES` on 3.18, which asks the directory's permission first (measured on
+  3.18, 4.19, 5.15 and 7.0; everywhere else in `/proc` all of them say
+  `EACCES`); a host's `EACCES` out of one of those directories is told as the
+  later kernel's `EPERM` (`proc_pid_dir_eperm` in `sys_file.c`). And
   `openat` diverts **synthesized files** (`sys_procfs.c`) to an in-memory guest
   view: `maps` (from the region list, PTE-true protections, `[heap]`/`[stack]`
   labels), `cmdline` (exec-time guest argv), `environ` (exec-time guest
@@ -2102,17 +2179,15 @@ then make the consequences the caller depends on true:
   trigger as a script in a sealed memfd via `execve("/proc/self/fd/N")` — the
   request is served from the fd itself: `execve`/`execveat` load the image
   through `pread`/a `dup` (the offset the guest owns never moves), and an
-  `O_RDONLY` `open` of a memfd-backed path returns a sealed-memfd snapshot of
-  its contents (writes keep failing, as they would on the sealed original;
-  `proc_own_fd_path` in `src/arm64emu/chroot/path.c`, fallback in `sys_file.c` openat). The
-  snapshot copies the file's **data extents** (`SEEK_DATA`/`SEEK_HOLE`,
-  `snapshot_data`) and sets the length once at the end, so it costs what the
-  guest itself wrote: a memfd is sparse, and a guest can `ftruncate` one to a
-  terabyte for the price of a syscall, which a copy read through to EOF turned
-  into a terabyte of zeros read and written — minutes, and every hole made
-  real in the host's memory — on a request the guest could repeat at will. A
-  filesystem that cannot answer `SEEK_DATA` is copied through as before
-  (`tests/arm64emu/chroot/fixtures/ownfdexec.c`, leg 5, over every tier). The
+  `open` of a memfd's link -- any mode -- is served by a host `dup` whose
+  open-file description the emulator keeps itself (`sys_ofd.c`, below;
+  `proc_own_fd_path` in `src/arm64emu/chroot/path.c`). It used to be a
+  read-only sealed copy of the contents, which is no description of the same
+  file: a write through it, or a read of what the original wrote after, told
+  the copy from the file (`tests/arm64emu/chroot/fixtures/reflinkobj.c` failed
+  on every phone), and a copy cost what the file's data did
+  (`tests/arm64emu/chroot/fixtures/ownfdexec.c`, leg 5, still asks that it
+  costs nothing of the kind). The
   execute-permission check (`exec_perm_check`, `sys_proc.c`) makes the same
   turn: with the path refused it applies the kernel's rule to the mode the
   descriptor reported rather than re-asking the path through `access(2)`, which
@@ -2261,7 +2336,9 @@ then make the consequences the caller depends on true:
   lock whose owner the guest cannot see is left out together with the
   requests queued behind it, a queued request whose owner it cannot see is
   shown with pid 0, an OFD lock's `-1` stands, and the numbering keeps the
-  gaps the kernel's iterator leaves. A host process holding a lock on a
+  gaps the kernel's iterator leaves. The emulator's own locks, those on
+  `/dev/zero` by which its sessions are known to be alive (see **`tmpfs`**
+  above), are left out too. A host process holding a lock on a
   shared file used to be named by both faces, with nothing else about it
   visible (`tests/arm64emu/chroot/fixtures/lockspid.c`, with `tests/arm64emu/chroot/hostlock.c` as the holder
   on the host side). Limits: beyond the registry cap extra guest processes
@@ -2395,8 +2472,31 @@ crashing guest can never corrupt IPC state.
 ## `memfd_create` and file sealing
 
 On a host whose kernel has `memfd_create` the guest call is forwarded 1:1 and
-seals are the kernel's own. A host without it (< 3.17 — the Android 7 class
-of device) is served by a fallback tier (`sys_misc.c`): the fd comes from an
+seals are the kernel's own -- all but `F_SEAL_FUTURE_WRITE` on a host before
+5.1 (a Galaxy S7's 3.18, a Pixel 5's 4.19; asked once of a memfd of the
+emulator's own, `mfd_host_future_write`), which refuses that one `EINVAL`
+while the guest was told a kernel that has it. There the emulator keeps it:
+`F_ADD_SEALS` hands the rest of the mask to the host -- which is where every
+refusal comes from, a description not open for writing, a memfd made
+without `MFD_ALLOW_SEALING`, `F_SEAL_SEAL` -- and then records the memfd's
+`(dev,ino)` in a table of the registry's shared mapping (`proctab.c`,
+`MfwTab`), since a seal is the inode's and holds in every process the memfd
+reaches. Once anything is in it, the write family, `sendfile`/`splice`/
+`copy_file_range` into a memfd, a hole punch and a shared writable `mmap`
+(`EPERM`; a read-only one's `mprotect` `EACCES`) ask it about a kernel memfd
+the descriptor class cache knows (`mfd_fw_sealed`), a memory read; and
+`F_GET_SEALS` adds the bit. Nothing pins the memfd for its record, so a
+record can outlive its memfd -- harmless while it lasts, a shmem inode number
+coming from a counter that would have to wrap -- and a window of the table
+that fills is swept of the records whose memfd no process of the registry
+holds a descriptor of (`fw_sweep`, which lets nothing go where a process's
+descriptors cannot be looked at; a memfd only in flight in a socket at that
+moment loses its seal). Until then such a host made every sealable memfd the
+file tier's, whose registry ran out at the 256th memfd made, closed or not;
+`ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1` serves the seal so on any host
+(the `(old-future-write tier)` rows, `tests/arm64emu/chroot/fixtures/mfdfuture.c`).
+A host without `memfd_create` (< 3.17 — the Android 7 class of device) is
+served by a fallback tier (`sys_misc.c`). The tier's fd comes from an
 unlinked file in the session's tmpfs backing dir, and everything the host
 cannot hold moves into the IPC broker daemon's **seal registry**
 (`proctab.c`), keyed by the backing file's `(dev,ino)` — seals are an inode
@@ -2414,7 +2514,14 @@ tier memfd on either side are answered as a kernel answers for a memfd —
 `EOPNOTSUPP` between two memfds (shmem has no `remap_file_range`) — before
 the seals are even a question, since the host would otherwise clone a
 file's blocks into the backing under `F_SEAL_WRITE`, or the backing out
-into a file (`reflink_denied` in `sys_file.c`). Only the sites that can
+into a file (`reflink_denied` in `sys_file.c`). A source that is not open
+is `EBADF` ahead of all of it, answered before the host is asked: Android's
+policy refuses an ioctl outside its list with `EACCES` first. A host kernel
+before 4.5 has no `FICLONE` of its own — the number is btrfs's ioctl, and
+any other file answers `ENOTTY` — so its `ENOTTY` is followed by the later
+VFS's answer in its order (`reflink_pre45`): `EXDEV` across superblocks,
+`EISDIR`, `EINVAL` for what is not a regular file, `EBADF` for the modes,
+then `EOPNOTSUPP`. Only the sites that can
 introduce a tier memfd into a process mark the cache — creation, an
 `SCM_RIGHTS` receipt, `dup`, and a re-open through a `/proc` fd link
 (judged by the new descriptor's own link target, not by the path's
@@ -2504,9 +2611,56 @@ oracle both ways, and run_tests.sh re-runs the memfd tests through the tier
 there is nothing to build a hugetlb mapping from on such a host. The two tiers
 compose, and `tests/arm64emu/chroot/fixtures/ownfdexec.c` is run over the cross product: the
 descriptor fallback for a re-open has to recognise a tier memfd's backing file
-where it recognised `"/memfd:…"`, and build its sealed snapshot from another
-one — with the seals in the registry, since the host will not refuse a write to
+where it recognised `"/memfd:…"`, and make its description of it the same
+way — with the seals in the registry, since the host will not refuse a write to
 a plain file.
+
+### A description the host will not make (`sys_ofd.c`)
+
+An `open` of `/proc/self/fd/N` is not a `dup`: it makes a new open-file
+description, with its own access mode, status flags and position, shared by
+`dup` and `fork` and by nothing else. Android's policy refuses it for a memfd
+on every device met (`EACCES`, whatever the mode; `dup`, `SCM_RIGHTS` and an
+`O_PATH` open get through), so the emulator makes the description itself. The
+open is checked as the kernel checks it -- the link must name a memfd (or one
+of the tier's files), `O_CREAT|O_EXCL` is `EEXIST`, `O_DIRECTORY` `ENOTDIR`,
+the mode against the guest's identity (`--fake-id`'s included), `O_DIRECT`
+where the host's shmem takes it (6.6), `O_TRUNC` against the seals -- and
+answered with a host `dup`, tagged with a state of the emulator's: mode,
+flags, position, in a page of shared anonymous memory of its own, so a `fork`
+shares it as it shares the description, and a lock in it (a futex word naming
+its holder, taken over from a holder that is gone) orders the position's
+users across processes. Every call that would show the dup's shared host
+description through answers from the state instead: the read/write family
+(`EBADF` for the mode, `O_APPEND` by `RWF_APPEND` -- an `fstat` and a
+`pwrite` before 4.16 -- and every transfer at an explicit offset, the
+position moved after), `lseek`, `F_GETFL`/`F_SETFL`, `ftruncate` (`EINVAL`),
+`fallocate`, `readahead`, record locks (the lock type against the mode),
+`F_ADD_SEALS` (`EPERM`), `FIONREAD`, `mmap` (`EACCES` for a mapping the mode
+cannot back, and a read-only one's shared mapping never made writable), and
+`sendfile`, `splice` and `copy_file_range` in their own orders, each end's
+position handed to the host as an offset where the call names none.
+
+A descriptor sent over `SCM_RIGHTS` names the same description, and Chrome's
+and Firefox's receivers check every region handle's mode (`F_GETFL`; a
+read-only one that reads back `O_RDWR` is a `CHECK` failure). So a message to
+another process of the registry that carries such a descriptor carries the
+descriptions along: a small memfd of the emulator's, put before the guest's
+descriptors (a receiver whose buffer is short loses the guest's last ones, as
+without it), holding each one's mode, flags and position by its index. The
+receiving emulator validates it, takes it out before the guest sees anything,
+moves the guest's descriptors down to the numbers the kernel would have given
+them, and tags each with a state of its own. What is not served: the position
+after such a hand-off is the receiver's own; `pidfd_getfd` hands over the
+host description; what the host keeps on the description itself stays shared
+with the original (OFD locks, `flock`, `F_SETOWN`, `O_ASYNC`, an `O_APPEND`
+set on the original); `fdinfo` shows the host's state; `SEEK_DATA`/
+`SEEK_HOLE` answer for a file with no holes; two `O_APPEND` writers race
+before 4.16; and another process's `/proc/<pid>/fd/N` is still the host's
+refusal. `ARM64EMU_OWNFD_FORCE_DENY=1` reaches the path on any host, and
+`tests/arm64emu/chroot/fixtures/mfdreopen.c`, `mfdreopenv2.c` and `mfdlock.c`
+are checked over it against what a real kernel prints (`mfdlock.c` where the
+host grants a lock on a memfd, which Android's policy does not).
 
 ## `personality(2)`
 
@@ -2955,7 +3109,15 @@ identity. Design (all gated on `m->fake_id`; plain host passthrough when off):
   `/proc` — takes the set out whole (`cred_get`) and judges the copy. Field by
   field it was neither: `setreuid` wrote the whole struct back over a sibling's
   `setfsgid`, and a `getresuid` could return a triple no setter ever wrote
-  (`tests/arm64emu/chroot/fixtures/credrace.c`).
+  (`tests/arm64emu/chroot/fixtures/credrace.c`). The rules (`ids_rule`) have a
+  second user: without `--fake-id` a setter is the host's, and one the host's
+  sandbox refuses (Android's app filter: every setter but `setresuid`) is
+  judged by them over the process's real ids, so the guest reads a kernel's
+  answer and not the filter's `ENOSYS`. The host is asked by the calling thread
+  alone; the other threads are then given the ids a granted call came to, by the
+  host libc's broadcast. A refused call is never broadcast: a thread that has
+  `SIGSYS` held off makes it all the same, and was the end of the process
+  (`tests/arm64emu/chroot/fixtures/setidthreads.c`).
 - **setuid/setgid bit on exec**: `do_execve` reads the file's mode; `S_ISUID`
   sets `euid/suid/fsuid` to the file owner's *remapped* id, `S_ISGID` the group
   — but only with group execute beside it (`S_ISGID` alone is the old

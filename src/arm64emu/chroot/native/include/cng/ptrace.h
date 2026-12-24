@@ -212,6 +212,25 @@ void cng_pt_report_event(struct cng_uregs *r, int event, u64 msg);
  * clone with these flags, and whether the child should auto-attach. 0 = none. */
 int cng_pt_clone_event(unsigned long clone_flags);
 
+/* A thread the calling tracee makes (thread.c, cng_thread_clone): whom it is
+ * followed by, decided before the clone as for a process -- PTRACE_O_TRACECLONE,
+ * unless CLONE_UNTRACED -- and carried to the new thread in its start record.
+ * There it claims its link before its creator learns its tid
+ * (cng_pt_thread_claim: 0, and `event` cleared, where the registry is full),
+ * and takes the auto-attached task's first stop before its first guest
+ * instruction (cng_pt_thread_child). The creator's PTRACE_EVENT_CLONE stop
+ * comes from cng_pt_report_thread, once the thread is there. */
+struct cng_pt_follow {
+    int event; /* PTRACE_EVENT_CLONE, or 0: not followed */
+    int tracer;
+    unsigned int options;
+    unsigned int seize;
+};
+int cng_pt_thread_follow(unsigned long clone_flags, struct cng_pt_follow *f);
+int cng_pt_thread_claim(struct cng_pt_follow *f);
+void cng_pt_thread_child(struct cng_ucontext *uc, const struct cng_pt_follow *f);
+void cng_pt_report_thread(struct cng_uregs *r, int event, long tid);
+
 /* Child side of a fork/clone, called in the new process. `event` non-zero means
  * the parent's tracer follows this creation: the child auto-attaches to the same
  * tracer and parks in its initial stop. Zero leaves it untraced. Also resets the
@@ -225,6 +244,14 @@ void cng_pt_fork_child(struct cng_uregs *r, int event);
  * leaves a synthetic exit the tracer collects, when it cannot host-reap us). */
 void cng_pt_exit_stop(struct cng_uregs *r, int wstatus);
 void cng_pt_exit_report(int wstatus);
+
+/* The death of the calling thread's whole group, by its exit_group or a
+ * fatal signal, made by this thread: `wstatus` as above. The kernel ends
+ * every other thread of the group with that status (do_group_exit), and a
+ * tracer of one is told so. Ours die of the host's SIGKILL, which publishes
+ * nothing; the status goes into the link of each traced one for the
+ * tracer's wait to report when it finds the thread gone (pt_reap_dead). */
+void cng_pt_group_exit(int wstatus);
 
 /* Wake every tracer polling in wait4 (a guest process died). */
 void cng_pt_wake_waiters(void);
@@ -284,6 +311,9 @@ int cng_pt_report_signal(struct cng_uregs *r, int sig, const cng_siginfo_t *si);
 int cng_pt_nostop(int sig);
 /* Is the guest's disposition for `sig` the default (ptsig.c's mirror)? */
 int cng_pt_sig_default(int sig);
+/* Has our handler for `sig` SA_RESTART: the guest's does, or nothing of the
+ * guest's is run. */
+int cng_pt_sig_sa_restart(int sig);
 
 /* The kick signal arrived (see CNG_PT_KICK_*): adopt a pending attach, service
  * a pending PTRACE_INTERRUPT or a cooperative group-stop. Called from the
@@ -342,6 +372,10 @@ void cng_pt_kick_taken(struct cng_ucontext *uc, int magic);
  * kernel would have restarted (an attach is a stop, not a delivery), put back
  * to be made again (cng_bounce_unwind), after the exit stop it owes. */
 void cng_pt_kick_unwind(struct cng_ucontext *uc);
+/* ...and, before anything else of an attach's kick, a call of the guest's own
+ * it cut short, made natively, put back at its svc to be made again, from
+ * what the tracer read of it (ptrace.c, pt_attach_blocked): 1 if it was. */
+int cng_pt_attach_rewind(struct cng_ucontext *uc);
 /* A request of the kick's kind carried by SIGSYS, to a thread that held the
  * kick blocked (sigsys.c), on the frame it interrupted: a trap it displaced is
  * made again when it was delivered `direct`ly onto that frame, and the stops

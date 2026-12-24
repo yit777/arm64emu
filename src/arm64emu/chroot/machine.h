@@ -128,6 +128,17 @@ struct Machine {
                                * leader_parked) is not in as.nthreads, so the
                                * arrival count alone cannot say it arrived */
     s32 dethread_parked;      /* siblings currently waiting at the rendezvous */
+    /* ---- a fork with its siblings held (sys_proc.c, fork_quiesce) ----
+     *
+     * `fork_gate` is odd while a guest thread forks with every other one
+     * held at a safepoint, and moves on by one at each claim and each
+     * release, so each hold has a value of its own: a thread parks for the
+     * value it found (ThrEnt.fheld) and sleeps on this word until it moves.
+     * `fork_arrive` is bumped by each thread that parks or leaves the thread
+     * registry, and is what the forking thread sleeps on. Both futex words;
+     * a fork child starts with neither. */
+    u32 fork_gate;
+    u32 fork_arrive;
     /* ---- job control while traced (signal.c, "group stop") ----
      *
      * The kernel's signal_struct group-stop state, which the host cannot keep
@@ -404,6 +415,8 @@ struct Machine {
      * heap): a name that found no slot would be a signalfd read untranslated. */
     struct SfdFd { int fd; u64 ino; } *sfd_fds;
     int sfd_fds_count, sfd_fds_cap;
+    u32 sfd_epolled;   /* one has been added to an epoll set, ever: a wait on
+                        * any of them may be answered by it (sigfd_wait_*) */
 
     /* Open fds of time-varying synthesized /proc files (loadavg, uptime,
      * stat — sys_procfs.c): a read starting at offset 0 regenerates the
@@ -727,6 +740,23 @@ int  guest_stop_pending(struct Machine *m);
  * to do is interrupt a blocked host syscall so the thread reaches the run-loop
  * safepoint, which is precisely what that signal already exists for. */
 #define DETHREAD_MAGIC 0x44544852   /* "DTHR" */
+/* A guest fork holds the rest of its thread group first (sys_proc.c, "a fork
+ * with its siblings held"): fork_quiesce before the host fork (0, or -EINTR
+ * when the fork is not to be made: an execve is dismantling the group, or a
+ * fatal signal is pending), fork_unquiesce in the parent once it is made,
+ * fork_gate_child in the child. Every other guest thread parks for it in
+ * fork_gate_pass: at the run loop's boundary, and in each of the emulator's
+ * own waits, which call it as they wake. fork_gate_due: is a sibling's fork
+ * waiting for this thread? */
+int  fork_quiesce(struct Machine *m);
+void fork_unquiesce(struct Machine *m);
+void fork_gate_child(struct Machine *m);
+void fork_gate_pass(struct Machine *m);
+int  fork_gate_due(struct Machine *m);
+/* ...and the value its kick carries, on the same reserved signal: like the
+ * de_thread call-out it only gets the thread out of guest code and out of a
+ * blocked host syscall, which the dispatcher restarts unseen. */
+#define FORKGATE_MAGIC 0x464b4754   /* "FKGT" */
 
 /* signal.c */
 /* Host-caught signals queued on this thread (per-thread ring; see signal.c). */
@@ -775,6 +805,7 @@ int sig_on_trampoline(CPU *c, u64 pc);
 /* Would sig_deliver_pending act on this thread's queue right now?
  * (rt_sigsuspend's sleep gate; see signal.c.) */
 int sig_pending_deliverable(struct Machine *m);
+int sig_pending_unblocked(void);   /* ...or dropped, there and then */
 /* rt_sigtimedwait: consume one pending signal from `set` off this thread's
  * capture ring without invoking its handler; fills the guest siginfo at
  * info_va when non-zero. timeout_ns < 0 = forever. Returns the signal number
@@ -819,16 +850,28 @@ int  clonekid_exit_signal(s32 pid);
  * and the SIGCHLD watcher ask as they take the host's SIGCHLD for it, a wait
  * as it reaps it. Async-signal-safe (sys_proc.c). */
 int  clonekid_tell(s32 pid);
-/* The SIGCHLD watcher's look at the clone children whose host SIGCHLD went
- * behind another one pending: each dead one's notice that has not gone is
- * sent now (sys_proc.c). */
-void clonekids_tell_dead(void);
+/* Is a child being forked just now, and `pid` none we know: that one, maybe,
+ * killed as it was born? The SIGCHLD watcher asks (sys_proc.c). */
+int  clonekid_unknown(s32 pid);
+/* A look at the clone children whose host SIGCHLD went behind another one
+ * pending: each dead one's notice that has not gone is sent now. `quick` in a
+ * signal handler: async-signal-safe, one that cannot be sent from there left
+ * for the next look. clonekids_dead_untold: is there one? (Async-signal-safe;
+ * sys_proc.c.) */
+void clonekids_tell_dead(int quick);
+int  clonekids_dead_untold(void);
 /* A clone child's notice, sent to this process as the kernel's
  * do_notify_parent sends it: signal `es`, `code` CLD_EXITED/KILLED/DUMPED
  * with `status`, from `pid`, with its CPU time packed as sig_cld_times
  * packs it. Handed to the host process-directed, so it is routed to a thread
- * that has it unblocked, or waits in the process's pending set (signal.c). */
-void sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times);
+ * that has it unblocked, or waits in the process's pending set (signal.c).
+ * `quick` from a signal handler. 0, or -errno where it could not be sent. */
+int  sig_send_clone_notice(int es, int code, int status, s32 pid, u64 times, int quick);
+/* ...and an ordinary child's SIGCHLD that the host's went without, from
+ * whoever finds it is owed once every other has been judged: a second behind
+ * one that stands, or none, as the guest's disposition has it. */
+void sig_send_chld_late(int code, int status, s32 pid, u64 times);
+int  sig_chld_watched(void);   /* the SIGCHLD watcher runs */
 /* The packing sig_cld_times makes, of a user and a system time. */
 struct timeval;
 u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
@@ -836,6 +879,19 @@ u64  sig_cld_times_tv(const struct timeval *ut, const struct timeval *st);
  * makes a child whose death the host's SIGCHLD does not report as the
  * guest's -- before the child is forked. */
 void sig_chld_watch(void);
+void sig_chld_settle(void);   /* let a SIGCHLD the watcher took reach this thread */
+/* Have every SIGCHLD the host sent before now judged: back where the kernel
+ * keeps a pending signal if it is the guest's, sent on as a clone child's own
+ * signal, or gone. 1 when the watcher runs, and a look the caller made before
+ * may have missed one (signal.c). */
+int  sig_chld_sync(void);
+/* A call that began when the watcher had taken `takes` of the host's SIGCHLDs
+ * (sig_chld_takes) came back EINTR, no handler of ours having run: resumed
+ * unseen if the watcher took the one that woke it (signal.c). */
+u32  sig_chld_takes(void);
+void sig_chld_stolen(u32 takes);
+/* How many host SIGCHLDs have been judged to be no SIGCHLD of the guest's. */
+u32  sig_chld_none(void);
 /* The host mask of a thread the emulator runs of its own (the tracer
  * watchdog, the SIGCHLD watcher): every signal but the host libc's own, 32 up
  * to its SIGRTMIN -- glibc's set*id broadcast (SIGSETXID) and musl's
@@ -890,6 +946,10 @@ int  sig_pgrp_session(int pg);   /* session of a process group, -1 if none is fo
  * stored guest value, and whether the timer signals one thread
  * (SIGEV_THREAD_ID). Async-signal-safe (plain loads); 1 = live slot. */
 int  ptimer_siginfo(s32 slot, u64 *val, int *thread);
+/* signal.c: a signalfd record's code made whole where the host's signalfd
+ * keeps only its low sixteen bits (a kernel before 4.16), which a mark of
+ * ours on a queued siginfo lies past. First of all, before what follows. */
+void sig_sfd_code(GSignalfdSiginfo *r);
 /* signal.c: a signalfd record of a signal a thread handed back to the process
  * (sig_retarget), or one whose siginfo came through this process's inbox
  * (sig_carry_send), rewritten as the signal it stands for. Called before the
@@ -1031,6 +1091,12 @@ void sig_tls_release(void);
 /* And the same for a fork child, which inherits its parent's queue by copy
  * and must start with an empty pending set. */
 void sig_fork_child(void);
+/* Hold every host signal on this thread, for a fork or a new thread: what is
+ * sent to the child must wait in the kernel until its queue is its own, when
+ * it opens its mask itself (sig_fork_child; thread_entry). Returns the mask
+ * before, for the creator's sig_release. */
+u64 sig_hold_all(void);
+void sig_release(u64 mask);
 /* Give up the emulator's claim on the host signals its pending-signal gate is
  * holding, without unblocking them (signal.c). For a caller that has taken the
  * host mask over itself. */
@@ -1275,12 +1341,13 @@ void exec_close_image(int fd);
  * component of /proc/self/exe is the utility it was run as. */
 #define PATH_STOP_AT_L2S   4
 /* PATH_CREATE_NAME: the caller makes the final component the way the kernel's
- * filename_create does (mkdir, mknod, symlink, link's new name) or replaces it
- * the way rename's lookup of its target does: that component is never
- * followed, a trailing slash included, and what a trailing slash says about
- * it -- EEXIST for a name that is there, ENOENT for one that is not unless
- * the call is mkdir -- is left to the host, to which the caller hands the
- * slash on (sys_file.c, pin_host_name). */
+ * filename_create does (mkdir, mknod, symlink, link's new name, a bind), or
+ * removes or renames it (unlink, rmdir, both ends of a rename), and the kernel
+ * looks up the directory it is in and not the component: it is never followed,
+ * a trailing slash included, and what a trailing slash says about it -- EEXIST
+ * for a name that is there, ENOENT for one that is not unless the call is
+ * mkdir, ENOTDIR for a link to be removed -- is left to the host, to which the
+ * caller hands the slash on (sys_file.c, pin_host_name). */
 #define PATH_CREATE_NAME   8
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out);
@@ -1322,8 +1389,12 @@ typedef struct {
      * say once the walk, or l2s_deref_pin, has gone on to the data file
      * (sys_file.c, l2s_pin_ro; asked by pin_ro). */
     int  l2s_ro;
-    char host[PATH_MAX];   /* the host path, as path_resolve produced it */
-    char base[256];        /* storage behind `name` when pinned */
+    char host[PATH_MAX];   /* the host path, as path_resolve produced it. A
+                            * pinned `name` is its last component, in place:
+                            * of any length, as too long a one is the
+                            * kernel's to refuse when it gets to it (an old
+                            * name before a new one), and one filesystem's
+                            * limit is not another's */
 } PathPin;
 
 /* Resolve and pin in one step -- what a syscall handler wants. Takes the
@@ -1436,6 +1507,13 @@ int  path_held(int fd);                  /* one of ours, in this process */
 int  path_held_snap(s32 pid, HeldSnap *s);   /* 0, or -1 for a pid unknown */
 int  held_snap_has(const HeldSnap *s, int fd);
 int  path_held_of(s32 pid, int fd);      /* 1, 0, or -1 for a pid unknown */
+/* A pidfd_getfd another guest process asks of this one, on a host without
+ * the call (sys_proc.c, "pidfd_getfd by the target's emulator"): noted by
+ * the kick's handler (async-signal-safe), served where kicks are -- the run
+ * loop's boundary and the emulator's own waits (pidfd_relay_serve, which
+ * looks at one word when nothing is asked). */
+void pidfd_relay_note(s32 tid, int fd);
+void pidfd_relay_serve(void);
 /* Around a guest close of `fd` (install 0) or a dup3 onto it (install 1):
  * -EBADF for a close of a held number, else a token for held_unguard, which
  * the caller passes once the host call is done. A dup3 onto a held number
@@ -1533,6 +1611,10 @@ const char *proc_self_tail(const char *canon);
  * own task/<tid>/ sub-path (same per-process files); *pid gets the pid. NULL
  * if canon does not name "/proc/<digits>/...". */
 const char *proc_other_tail(const char *canon, s32 *pid);
+/* The guest path of a directory the emulator serves in the host's place
+ * (sys_procfs.c, "a zombie the host hides"): its backing has no name, so an
+ * *at call relative to it goes by this one. 1 when fd is one. */
+int procfs_fd_dirname(struct Machine *m, int fd, char *out);
 /* The fd number when `host` names one of this process's own open fds
  * (/proc/self/fd/N and its own-pid / thread-self spellings), -1 otherwise.
  * Lets exec and open serve the request from the fd itself where the host
@@ -1635,12 +1717,18 @@ void bindtab_unshare(void);
 
 /* tmpfs emulation (path.c): a mount(2) of type tmpfs is backed by a fresh
  * empty host directory bound at the mountpoint. tmpfs_dir_new creates one
- * (host_out >= PATH_MAX) and returns 0 or -errno; tmpfs_session_cleanup drops
- * this invocation's directories and is a no-op anywhere but the session's root
- * process; tmpfs_sweep_stale (main, at startup) removes what invocations that
- * died without cleaning up left behind. */
-int  tmpfs_dir_new(struct Machine *m, char *host_out);
-void tmpfs_session_cleanup(struct Machine *m);
+ * (host_out >= PATH_MAX) and returns 0 or -errno. They all last until the last
+ * process of the session is gone, which is known by a lock that all of them
+ * hold (path.c, "how long a tmpfs lasts"): tmpfs_session_lock (main, before
+ * the first fork) takes it; tmpfs_session_leave, the very last thing a process
+ * does, gives it up and removes the directories if it was the last to have it;
+ * tmpfs_session_forget is for a child that is no guest; tmpfs_sweep_stale
+ * (main, at startup) removes what sessions killed before they could do that
+ * left behind. */
+int  tmpfs_dir_new(char *host_out);
+void tmpfs_session_lock(struct Machine *m);
+void tmpfs_session_leave(void);
+void tmpfs_session_forget(void);
 void tmpfs_sweep_stale(void);
 
 /* Entropy for the emulator's own use (sys_misc.c), as opposed to the guest's
@@ -1682,6 +1770,11 @@ int bind_locked(int i);
 int bind_count(void);
 int bind_get(int i, char *guest_out, char *host_out, int *ro_out);
 int bind_slot_of_canon(const char *canon);
+/* Is this canonical guest path a mount point itself -- a --bind's, or one the
+ * guest mounted -- and not just something in a mount? 1 with the host path of
+ * the directory the name is in (`dir`, >= PATH_MAX): the mount a removal or a
+ * rename of the name would write to is that one's. */
+int path_mount_point(struct Machine *m, const char *canon, char *dir);
 
 /* proctab.c: cross-process guest-PID registry in shared memory. Each guest
  * process publishes its NUL-joined argv, guest exe path, cwd, NUL-joined
@@ -1784,6 +1877,23 @@ u64  proctab_ctxsw(s32 pid);                     /* moves only while it runs */
  * /proc/<pid> find it, as a kernel's do -- but no longer the cmdline,
  * environ, exe and the rest it published (proctab_get answers nothing). */
 int  proctab_zombie(s32 pid);
+/* ...and one the host's /proc does not show: a hidepid /proc before 4.10
+ * shows a task only to whoever may ptrace it, which nobody but
+ * CAP_SYS_PTRACE may of a task with no mm. What it is told by in its place
+ * (sys_procfs.c, "a zombie the host hides"): its comm, its parent, the
+ * starttime it registered with and the CPU time it used, as its slot keeps
+ * them (proctab_zombie_get). ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE makes every
+ * guest zombie one (proctab_hide_forced). */
+typedef struct ProcZombie {
+    char comm[16];
+    s32  ppid;
+    u64  start;                  /* /proc/<pid>/stat starttime, ticks */
+    u64  utime_us, stime_us;
+} ProcZombie;
+int  proctab_zombie_hidden(s32 pid);
+int  proctab_zombie_get(s32 pid, ProcZombie *z);
+int  proctab_hide_forced(void);
+void proctab_comm_publish(void);                           /* exec, PR_SET_NAME */
 void proctab_set_cwd(s32 pid, const char *cwd);            /* chdir / fchdir */
 /* Is this a guest PID -- a slot whose stored starttime still matches the live
  * process, so that a number a killed process left in the table and the host
@@ -1791,6 +1901,12 @@ void proctab_set_cwd(s32 pid, const char *cwd);            /* chdir / fchdir */
 int  proctab_has(s32 pid);
 int  proctab_cmdline(s32 pid, char *out, u32 *len);        /* guest cmdline */
 int  proctab_get(s32 pid, struct ProcSnap *out);           /* full payload snap */
+/* The kernel memfds sealed F_SEAL_FUTURE_WRITE on a host that has no such
+ * seal (proctab.c, MfwTab; sys_misc.c): any at all, this one, and one more
+ * (0, or -ENOMEM when no room can be swept free). */
+int  proctab_fw_any(void);
+int  proctab_fw_has(u64 dev, u64 ino);
+int  proctab_fw_add(u64 dev, u64 ino);
 
 /* Containment for the syscalls that name another task by id -- kill, tkill,
  * tgkill, rt_sigqueueinfo, the nice/scheduler family. Guest PIDs and TIDs ARE
@@ -1900,6 +2016,15 @@ typedef struct {
 struct rusage;
 void proctab_helper_charge(const struct rusage *ru);
 void proctab_helper_charge_k(const KRusage *k);
+/* What clonekids_dead_untold is to clone children, of the children whose
+ * notice is SIGCHLD, from entry `i` on: the next one dead that no SIGCHLD of
+ * the guest's accounts for, marked as accounted for -- `owed`, by one about to
+ * be sent for it, else by one the guest is getting -- its death in `x` and
+ * `ru`; where to go on from, 0 for none left. And a host SIGCHLD for the
+ * death of `pid`: 1 and marked likewise, or 0 for a second, one having been
+ * sent for it so. Async-signal-safe (sys_proc.c). */
+int  clonekid_chld_next(int i, int owed, siginfo_t *x, KRusage *ru);
+int  clonekid_chld_claim(s32 pid);
 int  proctab_children_adjust(struct rusage *ru);
 /* The guest's own reaped children as the waits that reaped them reported
  * each (sys_proc.c): their CPU time summed in microseconds, and how many. */
@@ -2092,9 +2217,11 @@ void robust_list_exit_self(CPU *c);
 void robust_list_exit_group(CPU *c);
 /* The guest thread registry (sys_proc.c): every live guest thread of this
  * process by tid, with its personality. thr_reg_pers answers 0 for a tid it
- * does not hold. A fork child starts over with its one thread. */
+ * does not hold. A fork child starts over with its one thread. A thread on
+ * its way out leaves it with thr_reg_leave, which keeps it in sight of a
+ * sibling's fork until the host has no such task any more. */
 void thr_reg_add(s32 tid, u32 pers);
-void thr_reg_del(s32 tid);
+void thr_reg_leave(s32 tid);
 void thr_reg_set_pers(s32 tid, u32 pers);
 int  thr_reg_pers(s32 tid, u32 *pers);
 void thr_fork_child(void);

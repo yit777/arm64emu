@@ -166,6 +166,33 @@ else
     for _sc in forksys waitrestart jobctl; do
         pt_case "$_sc"
     done
+    # An attach to a process stopped already -- strace's own start (its child
+    # stops itself, the tracer SEIZEs it and sends SIGCONT), strace -p and
+    # gdb -p of a stopped job: the kernel reports the group stop it was in at
+    # once, a SIGCONT asks a SEIZE'd tracee for an EVENT_STOP ahead of its own
+    # stop (running or not), and a detach before any SIGCONT leaves it
+    # stopped. The emulation attached it only once something continued it.
+    pt_case seizestop
+    # A SEIZE of a child blocked in a call the filter lets through -- a ppoll
+    # or an epoll_pwait without a mask, a nanosleep -- leaves it in its call;
+    # the kick ended each with EINTR (strace's start SEIZEs a child in pause()
+    # and kills it, and the child exited 0 first). The tracer reads the call
+    # from /proc/<pid>/task/<tid>/syscall, which arm64emu chroot does not
+    # serve.
+    if [ -z "$ARM64EMU_NATIVE_EMU" ]; then
+        pt_case seizewait
+    else
+        skip "ptrace seizewait: the tracer reads the blocked call from /proc/<pid>/task/<tid>/syscall, which arm64emu chroot does not serve"
+    fi
+    # The threads a tracee makes, followed under PTRACE_O_TRACECLONE: the
+    # creator's EVENT_CLONE naming the tid, the thread's first stop before
+    # its first instruction, an entry for its first syscall stop; and the
+    # status a thread its group's death ends is shown with -- the
+    # exit_group's code, the signal, 0 for an exec -- here and for a thread
+    # SEIZE'd by its tid, whose group a thread nobody traces ends. The
+    # emulation followed no thread, and reported such a death as SIGKILL.
+    pt_case clonethr
+    pt_case groupexit
     # NT_ARM_SYSTEM_CALL, regs->syscallno: the call's number at its stops, -1
     # at every other, a write there lasting the way back to user space; and a
     # read cut short by a signal -- ERESTARTSYS at its exit stop, the signal's
@@ -219,6 +246,16 @@ else
     # tracee's per-task state used to sit in 128 slots that were never given
     # back, so the 129th attach was reported a success and never stopped.
     pt_case attachmany
+    # A tracee that dies in its stop, by another thread's exit_group or by a
+    # SIGKILL: its tracer's requests are ESRCH, and its wait has the death.
+    # The request used to be left with the dead tracee and waited on for good
+    # -- strace -f of a Go program that ended while its main thread was
+    # stopped, on an Android device.
+    pt_case stopdeath
+    # A signal sent at a call's entry stop: the kernel makes the calls that need
+    # not wait and cuts the others short. The emulation cut them all short, so a
+    # FUTEX_WAKE or the read of a file came back EINTR.
+    pt_case entrysig
     # process_vm_readv against a stopped tracee — strace's fast path, served
     # from the mailbox because the host may refuse it. The iovec counts are a
     # tracer's to choose and the emulation walks the arrays by them, so this

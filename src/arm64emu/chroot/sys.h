@@ -377,6 +377,7 @@ u64 mmap_min_addr(void);
 /* Anonymous backing fd (path.c): memfd_create, or an unlinked temp file where
  * the host kernel predates it (< 3.17 — Android 7 devices). */
 int a64_anonfd(const char *name);
+int a64_anondir(void);   /* an empty unlinked directory, for a view of one */
 int a64_mfdfile(int cloexec);
 
 /* ---- descriptors the emulator tracks by NUMBER ---------------------------
@@ -415,6 +416,64 @@ static inline void *fd_table_room(void *tab, int count, int *cap, size_t esz) {
     return n;
 }
 
+/* ---- descriptions the host will not make (sys_ofd.c) ---------------------
+ * A memfd opened again through its own /proc fd link, where the host refuses
+ * the open (Android's SELinux policy): the guest is handed a host dup, and the
+ * emulator keeps what a new open file description has of its own -- access
+ * mode, status flags, file position -- and applies it at every call that
+ * consults it. sys_ofd.c has the story.
+ *
+ * ofd_reopen makes the descriptor for an own fd `own` refused by the host:
+ * the new fd (to be judged against the limit, then given its state with
+ * ofd_tag), or -1 with errno; *acc and *fl are its mode and status flags.
+ * ofd_track_dup / ofd_track_close are fd_track_dup/close's (0 or -ENOMEM).
+ * ofd_acc: the description's access mode, or -1 for a descriptor that has no
+ * state of ours. fd_getfl: F_GETFL as the guest's description has it, in the
+ * host's spelling -- every question about a descriptor's mode asks this.
+ * ofd_rw_check: the refusals the read and write families meet first (EINVAL
+ * for a negative offset, then EBADF for the mode), 0 to go on; ofd_xfer the
+ * host transfer at the description's position (`cur`) or with its O_APPEND,
+ * 1 with *n the host call's answer, 0 to make the ordinary call.
+ * ofd_pos_take/ofd_pos_give: the position for a splice-family call, held
+ * against every other user of it until it is given back (moved or not).
+ * ofd_scm_*: the descriptions an SCM_RIGHTS message carries to a peer of the
+ * registry (sys_net.c). ofd_locks_*: the atfork triple's (main.c). */
+extern int g_ofd_n;
+static inline int ofd_any(void) { return __atomic_load_n(&g_ofd_n, __ATOMIC_RELAXED) != 0; }
+int  ofd_reopen(CPU *c, int own, int hflags, int *acc, int *fl);
+int  ofd_tag(int fd, int acc, int fl, s64 pos);
+int  ofd_track_dup(int oldfd, int newfd);
+void ofd_track_close(int fd);
+int  ofd_acc(int fd);
+int  fd_getfl(int fd);
+s64  ofd_rw_check(int fd, int write, int cur, s64 pos);
+int  ofd_xfer(int fd, int write, const struct iovec *iov, int cnt, int cur, s64 pos,
+              u32 flags, ssize_t *n);
+int  ofd_lseek(int fd, s64 off, u32 whence, s64 *ret);
+int  ofd_fcntl(int fd, int cmd, u64 arg, u64 *ret);
+int  ofd_pos_take(int fd, s64 *pos, void **h);
+void ofd_pos_give(void *h, s64 pos, int moved);
+int  ofd_append_flag(int fd);
+int  ofd_same(int a, int b);
+typedef struct OfdScm { void *rec; u32 n; } OfdScm;
+/* The control-buffer room the token takes: one SCM_RIGHTS element of one
+ * descriptor, the host's layout. */
+#define OFD_SCM_ROOM CMSG_SPACE(sizeof(int))
+ssize_t ofd_scm_attach(int sock, u8 *hb, size_t hlen, size_t hcap, int *tok);
+size_t  ofd_scm_strip(u8 *fdp, size_t nfd, OfdScm *out);
+void    ofd_scm_apply(OfdScm *in, const u8 *fdp, size_t keep);
+void ofd_locks_take(void);
+void ofd_locks_drop(void);
+void ofd_locks_reinit(void);
+/* The read and write families' first look: free until the process has one. */
+static inline s64 ofd_rw_refused(int fd, int write, int cur, s64 pos) {
+    return __builtin_expect(ofd_any(), 0) ? ofd_rw_check(fd, write, cur, pos) : 0;
+}
+static inline int ofd_rw(int fd, int write, const struct iovec *iov, int cnt, int cur,
+                         s64 pos, u32 flags, ssize_t *n) {
+    return __builtin_expect(ofd_any(), 0) && ofd_xfer(fd, write, iov, cnt, cur, pos, flags, n);
+}
+
 /* ---- memfd_create fallback tier (sys_misc.c) ----------------------------
  * Client side of the broker seal registry: a per-process fd classification
  * cache plus the seal policy the host kernel cannot apply. The cache's only
@@ -440,6 +499,11 @@ int  mfd_fallocate_denied(CPU *c, int fd, int mode, u64 off, u64 len);
 int  mfd_fcntl(CPU *c, int fd, int cmd, u64 arg, u64 *ret); /* 1 = handled */
 int  mfd_link_rewrite(CPU *c, const char *hostlink, char *buf /*PATH_MAX*/);
 void mfd_track_native(int fd, u64 dev, u64 ino);   /* a real kernel memfd */
+int  mfd_kernel(int fd);   /* is `fd` a kernel memfd, the guest's or not? */
+/* F_SEAL_FUTURE_WRITE on a kernel memfd where the host has none (sys_misc.c):
+ * whether it is served so, and whether it holds `fd`'s memfd. */
+int  mfd_fw_emulated(void);
+int  mfd_fw_sealed(int fd);
 
 /* ---- a write-sealed memfd, mapped read-only and shared --------------------
  * F_SEAL_WRITE takes a deny-writable reference on the inode's address space,
@@ -500,6 +564,11 @@ static inline int resolve_pin(CPU *c, int dirfd, u64 path_va, unsigned rflags,
 #endif
     return r;
 }
+
+/* What making the pinned name is told under a :ro bind, 0 where none covers it
+ * (sys_file.c); `slash` is whether the guest wrote one after the name, `dir`
+ * whether a directory is being made. */
+u64 ro_create_refusal(struct Machine *m, const PathPin *pin, int slash, int dir);
 
 /* Resolve, pin, and spell the target as a path for the syscalls that have no
  * *at form at all (the xattr family, inotify_add_watch): the pinned parent is
@@ -584,16 +653,18 @@ static inline int access_pinned(const PathPin *p, int mode) {
  * (F_OK/R_OK/W_OK/X_OK); returns 0 or -EACCES.
  *
  * Needed wherever --fake-id is in force, because the host can only answer for
- * the emulator's own identity, and the owner the guest sees is the remapped
- * one (remap_uid/remap_gid) it sees in every stat. Root's bypass is the
- * kernel's own: CAP_DAC_OVERRIDE grants read and write whatever the mode says,
- * and execute only where at least one execute bit is set. */
+ * the emulator's own identity (fake_access_ok, below, says which owner a file
+ * is judged by there). Root's bypass is the kernel's own: CAP_DAC_OVERRIDE
+ * grants read and write whatever the mode says, and execute only where at
+ * least one execute bit is set -- or where the file is a directory, which root
+ * may always search. */
 static inline int mode_access_ok(u32 uid, u32 gid, const u32 *groups, int ngroups,
                                  u32 fowner, u32 fgroup, u32 fmode, int mode) {
     unsigned want = ((mode & R_OK) ? 4u : 0u) | ((mode & W_OK) ? 2u : 0u) |
                     ((mode & X_OK) ? 1u : 0u);
     if (!want) return 0;              /* F_OK: existence, and it was stat'able */
-    if (uid == 0) return ((want & 1u) && !(fmode & 0111u)) ? -EACCES : 0;
+    if (uid == 0)
+        return ((want & 1u) && !(fmode & 0111u) && !S_ISDIR(fmode)) ? -EACCES : 0;
     unsigned grant;
     if (uid == fowner) grant = (fmode >> 6) & 7u;
     else {
@@ -602,6 +673,32 @@ static inline int mode_access_ok(u32 uid, u32 gid, const u32 *groups, int ngroup
         grant = ingrp ? (fmode >> 3) & 7u : fmode & 7u;
     }
     return (want & ~grant) ? -EACCES : 0;
+}
+
+/* The same question under --fake-id, about a file as the host's stat gives it:
+ * may the guest identity uid:gid, one it holds now, do `mode` with it?
+ *
+ * A file of another host user's is judged by the ownership the guest is shown
+ * (vis_uid/vis_gid), and so is everything where the asker is fake root. A file
+ * of the invoking user's own is not, once the guest has dropped root. Every
+ * file the guest makes is the invoking user's on the host, whichever fake
+ * identity made it, and no record is kept of which (docs/arm64emu/README.md):
+ * the owner shown for it is always the configured identity. So the owner shown
+ * cannot tell a file the asker made a moment ago from one of root's, and
+ * judging by it refused a program its own private files -- apt's _apt user
+ * writes gpgv a 0600 keyring, which gpgv opened and then, asking access(R_OK),
+ * was told it might not read. What the host does with such a file is what an
+ * open of it gets: the owner's bits decide. The native tier answers the same,
+ * the host's own access(2) being its answer. */
+static inline int fake_access_ok(const struct Machine *m, u32 uid, u32 gid,
+                                 const u32 *groups, int ngroups,
+                                 const struct stat *st, int mode) {
+    u32 md = (u32)st->st_mode;
+    if (uid != 0 && (u32)st->st_uid == m->host_uid)
+        return mode_access_ok(uid, gid, groups, ngroups, uid, gid, md, mode);
+    return mode_access_ok(uid, gid, groups, ngroups,
+                          vis_uid(m, (u32)st->st_uid, md),
+                          vis_gid(m, (u32)st->st_gid, md), md, mode);
 }
 
 /* access(2) about an OPEN DESCRIPTOR rather than a name -- what execve needs,
@@ -710,6 +807,11 @@ int procfs_fd_stat(struct Machine *m, int fd, struct stat *st);
 /* The path a synthesized file was opened as, which its fd link names (as
  * d_path names the kernel's), into `out` (>= PATH_MAX). 1 when there is one. */
 int procfs_fd_name(struct Machine *m, int fd, char *out);
+/* getdents64 of a directory the emulator serves for a zombie the host hides
+ * (sys_procfs.c): 1 when fd is one, with *res the bytes or -errno; and the
+ * entries such zombies have in the /proc listing, once the host's is over. */
+int  procfs_zdir_dents(struct Machine *m, int fd, u8 *buf, size_t cap, long *res);
+long procfs_zombie_dents(int fd, u8 *buf, size_t cap);
 /* The guest's children's usage (sys_proc.c): RUSAGE_CHILDREN as the guest's
  * own children account for it -- the host's figure less what the emulator's
  * own reaped helpers charged (proctab.c), and the RSS high-water mark tracked
@@ -781,6 +883,23 @@ int sigfd_tracked(struct Machine *m, int fd);
 s64 sigfd_fill(CPU *c, int fd, u8 *out, size_t len);
 void sigfd_unmark_fd(struct Machine *m, int fd);
 int  sigfd_track_dup(struct Machine *m, int oldfd, int newfd);   /* 0 or -ENOMEM */
+/* A signalfd in a wait -- ppoll, pselect6, epoll_pwait (sys_sig.c). begin,
+ * before the host's wait, given whether a signalfd may answer it (sigfd_polled,
+ * per descriptor; Machine.sfd_epolled for an epoll set); stands, after it and
+ * after every look that follows, with what the host said: 0 to look again
+ * without waiting. sigfd_wait_on: what a wait returns that nothing has
+ * answered after all. */
+typedef struct {
+    u8 may;          /* a signalfd may answer, for a thread that blocks SIGCHLD */
+    u8 waited;       /* the last look may have slept */
+    u32 none;        /* sig_chld_none() from before the last look */
+} SigfdWait;
+int  sigfd_polled(struct Machine *m, int fd);
+void sigfd_wait_begin(SigfdWait *w, int may, int nowait);
+int  sigfd_wait_stands(SigfdWait *w, int r);
+int  sigfd_wait_on(void);
+struct epoll_event;
+int  sigfd_epoll_true(int epfd, struct epoll_event *evs, int r);
 
 /* sys_seccomp.c: guest seccomp-BPF. seccomp_gate runs the installed filters
  * for one guest syscall; it returns 1 when the call must not run (with *ret as

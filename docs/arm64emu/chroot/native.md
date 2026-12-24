@@ -28,7 +28,9 @@ and `--strace-full`, the step diagnostics (`--debug`, `--reg-trace`,
 rest itself, before anything that cannot be undone (`preflight.c`): the
 process has one thread; a forked child of it can set `no_new_privs`, install a
 seccomp filter, and is then trapped by it (an emulator underneath may accept a
-filter and ignore it); guest code can be made executable there -- anonymous
+filter and ignore it; the trap is the child's death, and it is undumpable, or
+a host that pipes its cores to a crash handler would run that at every start);
+guest code can be made executable there -- anonymous
 memory turned executable, the loader's anonymous strategy, or the program's
 file mapped executable, the file-backed one; and a program linked at a fixed
 address (`ET_EXEC`) finds that address free. The view (the rootfs, the binds,
@@ -74,6 +76,11 @@ environment being out of its reach.
   where it is denied.
 - **Fidelity beyond chroot+bind:** fake user identity (`-u`/`--fake-id`), `/proc`
   emulation (`--no-proc` to disable), and `link2symlink` (`-l`/`--link2symlink`).
+  Without it, or under a bind at `/proc`, the `exe`, `cwd` and `root` links of
+  a guest process are still answered where that `/proc` has no such file:
+  `readlink` gives the view's target, and opening or running one follows it.
+  A dynamic linker may need `exe` before the program starts (Android 8's
+  aborts without it). As names they are the rootfs's or the bind's.
 
 ## Threat model — containment, not a sandbox
 
@@ -311,6 +318,67 @@ guest just closed) goes to the kernel as -1, in a copy of the control data
 same (`sys_file.c`, `dirfd_of_two`; `sys_net.c`, `cmsg_g2h`):
 `tests/arm64emu/chroot/c/closednum.c` is both suites' test of it.
 
+A call with two names is also answered in the kernel's order: the flags, the
+first name, the second. A directory that cannot be pinned ends the call before
+the kernel has it, so where that is the second name's the kernel is first asked
+about the first one, by the same call with `/` for the second: a name nothing
+can be renamed or linked to, refused only once the first has passed
+(`pin_errno_second`, `first_passed`). A second name the dispatcher refuses
+itself — one it cannot read, an overlong or an empty one, a `..` through what
+is no directory, one of the l2s machinery's — waits for its turn the same way
+(`e2` in `dispatch_1`), and a first one for the flags' (`name_errno`). Both
+suites run `tests/arm64emu/chroot/c/nameorder.c`, which crosses the ways for
+each to fail, and `fixtures/nullname.c`, a NULL name's. A `:ro` bind, a mount
+the host knows nothing of, is asked about after all of that, as the kernel asks
+about its mounts: `EROFS` for two names under it, and `EXDEV` for one alone
+(`mv` copies after that, and gives up at an `EROFS`), a link's only once its
+new name is found free (`fixtures/roorder.c`).
+
+A name to be made, removed or renamed — by `mkdir`, `mknod`, `symlink`, a
+link's new name, `unlink` and `rmdir`, either end of a rename, an `O_CREAT`
+open, a bind — is not one the walk is for: the kernel looks up the directory
+it is in, and judges the rest as it is written. The walk follows a link with a
+slash after it and folds a final `.` or `..` into the directory it stands for,
+and the host was then asked about that: `rename("d/.", "x")` moved `d` for the
+kernel's `EBUSY`, `rmdir("link/")` removed the directory behind the link, and
+`mkdir("nope/.")` made `nope`. So such a name is told apart first
+(`cng_path_last`), only its directory is walked to, and the host is handed the
+rest as it stands, `name/` or `.`, to refuse in its own order
+(`xlate_parent`, `monitor/dispatch.c`). `..` and the root are handed over as
+`.` too, no `..` of the guest's ever reaching the host: the three are refused
+alike but by `rmdir`, whose errno the dispatcher puts right. `O_CREAT|O_EXCL`
+follows no final link. Both suites run `tests/arm64emu/chroot/c/dotlast.c` and
+`lastname.c`, which look at the tree afterwards as well.
+
+The walk answers with the reason where a name leads nowhere. Every directory on
+the way has to be there, be one and be one the caller may search, the one a `..`
+leaves again and the one a final `.` names included (`dir_passable`), and that
+in a symlink's target as in what the guest wrote: `l -> nope/../f` is `ENOENT`,
+where the `..` took back a component nobody had looked at and the call opened
+`f`. The dispatcher refuses the call with that errno in its turn, the flags'
+first (`REFUSE`, `name_errno`); fake root has the directory that could not be
+searched lent to it like any other (`lim.refused`, `dac_next`). Both suites run
+`c/wayto.c`. And what a name is, is asked of the name the walk came out at: a
+`/proc` file the monitor answers for was told by the name as it was written, so
+that through a link to it, or to `/proc`, the guest read the host's
+(`proc_name`, `fixtures/procvialink.c`).
+
+The `:ro` question waits for all of that in a call with one name as well, and
+for what is found there: an open is asked in `ro_open`, where `O_CREAT` of a
+file that exists is no write (a lock file's open was `EROFS`) and a FIFO, a
+socket or a device is not on the mount, a name to be made in `ro_create`, an
+`AF_UNIX` bind's among them. `fixtures/roname.c` has a kernel's answers for 66
+calls about 41 names, for a user and for root.
+
+A name that is a mount point itself is nobody's to remove, rename or replace.
+The walk makes the root of the bind of it, which the host takes for a directory
+like any other: `rmdir("/media")` removed the directory bound there, outside the
+rootfs, and a rename moved it in. `unlinkat` and the renames tell such a name
+(`mount_point`: the canonical guest name the walk came out at, `lim.canon`,
+which costs nothing for a name that ends like no bind) and answer `EBUSY` in the
+kernel's order, where the mount asked about is the one the name is in
+(`fixtures/mountpoint.c`).
+
 Directory descriptors are part of the same containment: a name relative to a
 dirfd is resolved by the kernel with no rootfs in the way, so every directory
 the guest can hold a descriptor on must have a guest name — inside the view,
@@ -452,19 +520,25 @@ in between, a tracer's kick or a kill(2), would be written at that stack's top,
 over the frames there. A plain fork is the libc's `fork()`, the
 tid words then the guest's call's. The handler's entry switches to the host
 context of the thread it lands on -- the pthread's TCB and shadow call stack --
-found by tid. What the libc made for such a thread is the host's, and an
-exec's sweep leaves it while the thread lives (a fork child's one thread goes
-on as the process): glibc and musl carve their thread record and TLS from
-the stack we give them, while bionic carves only the record there and maps
-the rest (its TLS, a shadow call stack, an alternate stack), so each thread
-marks an address inside each of those -- its thread pointer, x18, the
-alternate stack bionic set -- and the sweep keeps the mapping a mark lies in
-with the guards that abut it. bionic's fork child keeps every thread's record
-on its list of threads, so it keeps the other threads' stacks too. Of the
-scratch stacks the handler's work runs on, keyed by tid, a fork child keeps
-the forking thread's, which the handler making the fork stands on and holds by
-its index: the child takes it over under its own tid at that index, and gives
-the other threads' back.
+found by tid. A trap's handler is also on the thread's scratch stack from its
+first instructions (`cng_hentry_stack`): below the guest's stack pointer goes
+the kernel's signal frame, some 4.7 KiB, and nothing of ours, since a guest can
+leave little more than that -- the child of musl's `posix_spawn` has 5120
+bytes, its arguments right under them. A frame on an alternate stack of the
+guest's stays the handler's until SIGSYS is blocked and that stack disarmed, or
+a SIGSYS sent from elsewhere would be put over it. What the libc made for such
+a thread is the host's, and an exec's sweep leaves it while the thread lives (a
+fork child's one thread goes on as the process): glibc and musl carve their
+thread record and TLS from the stack we give them, while bionic carves only the
+record there and maps the rest (its TLS, a shadow call stack, an alternate
+stack), so each thread marks an address inside each of those -- its thread
+pointer, x18, the alternate stack bionic set -- and the sweep keeps the mapping
+a mark lies in with the guards that abut it. bionic's fork child keeps every
+thread's record on its list of threads, so it keeps the other threads' stacks
+too. Of the scratch stacks the handler's work runs on, keyed by tid, a fork
+child keeps the forking thread's, which the handler making the fork stands on
+and holds by its index: the child takes it over under its own tid at that
+index, and gives the other threads' back.
 
 **The filter is the whole of the interception.** When it cannot be installed
 there is nothing left that intercepts, and the invocation — a rootfs, binds,
@@ -504,9 +578,11 @@ Two layers handle this:
   so this does not depend on nested signal delivery.
 - **Block-list probe (for re-issued path syscalls).** Some syscalls we *do*
   re-issue (translated path syscalls) are also Android-blocked — notably
-  `fchownat` and `mknodat`. At monitor install we measure the ambient filter:
-  fork a child that (with only Android's filter active) invokes each candidate
-  with harmless NULL args and records which trap. The dispatcher then emulates
+  `fchownat` and `mknodat`. At startup, before the rootfs or the program is
+  looked up (those lookups use such calls themselves, and nothing catches a
+  trap yet), we measure the ambient filter: fork a child that (with only
+  Android's filter active) invokes each candidate with harmless NULL args and
+  records which trap. The dispatcher then emulates
   the blocked ones as `-ENOSYS` instead of re-issuing. This runs in the child's
   normal flow (not nested), so it does not depend on nested SIGSYS delivery, and
   off Android nothing is blocked so everything re-issues normally.
@@ -594,10 +670,85 @@ and a report in the child's link that the parent's wait collects for
 child did not make in the kernel. That reaches a parent whose waits come to
 the monitor — a tracer's, a tracee's; an untraced parent's wait goes to the
 kernel and does not see it. `SIGCONT` itself is
-sent as well, to be stopped for and delivered like any other signal. A wait the
+sent as well, to be stopped for and delivered like any other signal, and it
+flushes the stop signals queued for the group, as the kernel's does. A
+`SIGCONT` also asks every `SEIZE`d tracee for a `PTRACE_EVENT_STOP` of
+`SIGTRAP` (`JOBCTL_TRAP_NOTIFY`): a listening one takes it at once, a running
+one at the kick that brings the request, a stopped one as its stop ends —
+after the exit stop of a call it is resumed into — and every one before the
+`SIGCONT`'s own stop; a `PTRACE_LISTEN` that finds one asked for takes it at
+once. Such a trap, and an `INTERRUPT`'s, reports the group's stop signal while
+a group stop is in force, as `do_jobctl_trap` does. It used to be the
+listening tracee's alone.
+
+An attach to a process the host has stopped — strace's own start, whose child
+stops itself before the `SEIZE`, `strace -p` and `gdb -p` of a stopped job —
+finds it in a stop that runs nothing of ours. The kernel makes it a traced task
+still in its group stop, which its tracer's wait reports at once, before
+`ptrace()` returns: by the stop signal, as `PTRACE_EVENT_STOP` for a `SEIZE`.
+So the tracer wakes it with a `SIGCONT` of the host's, and it adopts the attach
+into that group stop before it runs a guest instruction (`pt_attach_stopped`);
+an `ATTACH`'s own `SIGSTOP` waits behind it, for a resume or a `SIGCONT` to
+flush, and the wake itself is taken back unreported where the stop left
+`SIGCONT` blocked and queued it (`raise()` blocks everything around its
+`tgkill`). A thread attached while a traced sibling holds its group in a stop of
+ours adopts into that one. The stop signal is the one the real parent's wait
+would report, asked without taking it where the tracer is that parent; one
+whose report was taken, or another parent's, says `SIGSTOP`. The wake is the
+host's to report: a tracer that is the real parent takes its `WCONTINUED`
+report back at once (the `SIGCHLD` is sent all the same), another parent sees
+the process continued, and the process's threads not traced run on, as in
+every group stop of ours. A process that catches `SIGCONT` would run its
+handler for a continue the kernel never makes, and is attached only when it is
+next continued. A group stop outlasts the trace: a detach before any
+`SIGCONT` stops the process again (`pt_detach_restop`, for the last of its
+traced threads), with `SIGSTOP`, as the tracee leaves its stop — a stop the
+host reports to the real parent, which a tracer that is that parent takes back
+when the parent had taken the report of the stop it attached in.
+
+An attach to a running task is the tracee's to adopt, when it takes the kick
+that carries it, and the tracer's `ptrace()` returns once it has: the kernel's
+makes the task a tracee before it returns, and a signal sent to it from then
+on reaches the tracer, an ignored one too. One sent before the adoption met
+the untraced task's disposition — a default `SIGCONT` right after a `SEIZE`
+was dropped, and its stop never came. Adopted means the tier's signal
+handlers are in, which are process-wide: until they are, a fatal signal a
+sibling takes is the host's default action, and the group's status never
+reaches the tracer (the tracee was reported killed by `SIGKILL`). The tracee
+claims the attach before it adopts it and lets the tracer go only after.
+The wait is short, and not made for a task that cannot take the kick (one
+the host keeps stopped, one on its way out), which adopts the attach when it
+can.
+
+A wait the
 `SIGSYS` handler polls for a tracer or a tracee is cut short by a signal the
 guest takes delivery of the way `do_wait` is, with `ERESTARTSYS`: made again
 under an `SA_RESTART` handler, `EINTR` without one.
+
+A stop does not keep a tracee alive: a `SIGKILL` ends it, and so does the
+`exit_group` of another thread of its process. A request waits for the parked
+tracee's answer, so the wait looks whether there is still one to give it, and
+is `ESRCH` when there is not (`pt_cmd`), as `ptrace_check_attach` is. A
+tracee that is no child of the tracer's and died so is reported to its wait
+(`pt_reap_dead`) with the status the kernel's `do_group_exit` ends every thread
+of a dying group with: the `exit_group`'s code, the fatal signal, or 0 for the
+threads an exec ends. The thread that makes the death leaves it in the link of
+every other traced thread of its group (`cng_pt_group_exit`) — an
+`exit_group` is trapped in every thread for it, traced or not, once a process.
+`SIGKILL` is reported only where nobody left one; it used to be every such
+death's.
+
+The threads a tracee makes are followed as its processes are: under
+`PTRACE_O_TRACECLONE` (a thread's clone is a "clone" event, its exit signal not
+being `SIGCHLD`), unless `CLONE_UNTRACED`, the creator reports
+`PTRACE_EVENT_CLONE` with the new tid, and the thread — a pthread of the
+host's (`thread.c`) — claims its link before the tid is out, then takes an
+auto-attached task's first stop before its first guest instruction:
+`PTRACE_EVENT_STOP` for a `SEIZE`d tracer, `SIGSTOP` for an `ATTACH`ed one,
+with the frame it enters the guest with as its registers (x0 0, clone's
+return in a child). It has no clone of its own to end: its first syscall stop
+is an entry. It used to go unfollowed, so `strace -f` showed a threaded
+program's main thread and not the threads it starts.
 
 `NT_ARM_SYSTEM_CALL` is the kernel's `regs->syscallno`: the number of the call
 in progress — x8's low 32 bits, as the tracer left it at the entry stop — at
@@ -622,9 +773,18 @@ kernel's would: the exit stop shows the call's restart code (`-ERESTARTSYS` for
 a read), and the signal's stop finds the call at its `svc` with `orig_x0`, to
 be made again after it, or turned into `EINTR` by a handler without
 `SA_RESTART`. One pending as that call is about to be made is let go just
-before it (`cng_pt_unhold`), and the call is made after it. The bounce stubs
-are put back in place, as for a kick. A stop signal a call
-sends its own thread is taken once the call is over, the same way.
+before it (`cng_pt_unhold`), and the call is made after it. A call a signal
+finds at its `svc` was not made yet, unless the kernel put it back there to
+restart it; the usual case is a signal that came at the call's entry stop. The
+kernel goes on into such a call with the signal pending, so that one with no
+need to wait has its result and one that would wait is cut short. The tier
+cannot, and asks the same question first (`pt_unmade_code`): a call that would
+not wait — a descriptor that is ready, or one nothing interrupts, like
+`FUTEX_WAKE` — is made after the signal, and only the rest are cut short. All
+of them used to be: `FUTEX_WAKE` came back `EINTR`, which a Go program under
+`strace -f` died of. The bounce stubs are put back in place, as for a kick. A
+stop signal a call sends its own thread is taken once the call is over, the
+same way.
 
 A running task is reached by a kick signal of ours, and the kick lands wherever
 the thread is — which, for a thread blocked in a call made on its behalf, is
@@ -639,10 +799,21 @@ out of: its stop reports the guest's registers from the dispatch's own record,
 and a tracer that changes them abandons the call in flight, which is then made
 again as the tracer left it. The kick is `SA_RESTART`, so a call it interrupts
 is restarted rather than failed with `EINTR`. That covers what the kernel
-restarts after any `SA_RESTART` handler. A `poll`, `select`, `nanosleep` or
-timed futex the guest makes natively is one the kernel restarts only when no
-handler runs at all, and the kick is a handler, so after an attach such a call
-still returns `EINTR` (a known gap, recorded under M106 in native-history.md).
+restarts after any `SA_RESTART` handler. A `ppoll`, `pselect6` or
+`epoll_pwait` without a mask, or a `nanosleep`, that the guest makes natively
+-- the filter lets them through -- is one the kernel restarts only when no
+handler runs at all, or never cuts short for an attach, and the kick is a
+handler: such a call came back `EINTR`, with `orig_x0` gone from the frame
+(strace's own start SEIZEs a child in `pause()` and kills it, and the child
+exited 0 first). So the tracer reads the call the task is blocked in from
+`/proc/<pid>/task/<tid>/syscall` before it kicks, and the kick's handler
+puts it back at its svc to be made again where the frame shows that call
+come back `EINTR` (`cng_pt_attach_rewind`); a sleep is made again for what
+is left of it, which the kernel wrote to its remaining-time argument. Still
+`EINTR`: a relative sleep that asks for no remaining time, a timed
+`FUTEX_WAIT` (a spurious wakeup to its caller), and any of them where that
+file cannot be read -- under `arm64emu chroot` among them, which does not
+serve it (the gap recorded under M106 in native-history.md).
 
 The kick is an ordinary signal, and a thread can block it, where the kernel's
 attach is a `SIGSTOP` no mask holds back. To a thread whose mask holds the

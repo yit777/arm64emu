@@ -50,6 +50,9 @@ typedef struct {
     u64 sigmask;              /* written by guest_sigmask_set alone */
     u64 *sigmask_pub;         /* where other processes read it, for this
                                * thread's /proc status (proctab.c), or NULL */
+    u64 host_blocked;         /* `sigmask` as it was last given to the host:
+                               * what the next one unblocks
+                               * (sig_sync_host_mask) */
     u64 saved_sigmask;        /* rt_sigsuspend: mask to record in the frame */
     int have_saved_sigmask;
     /* Copies of the Machine's call-out counters (machine.h). stop_gen is
@@ -58,6 +61,12 @@ typedef struct {
      * thread belongs to, and a stale one means an execve replaced it. */
     u32 stop_gen;
     u32 image_gen;
+    /* The fork gate (machine.h, fork_gate): how many times this thread holds
+     * it -- a fork it makes, and one made inside that fork's preparation --
+     * and whether it has left the thread registry on its way out, after
+     * which it parks for nobody's fork: the forking thread waits for it to
+     * be gone instead (sys_proc.c, thr_reg_leave). */
+    u8  fork_owned, fork_left;
     /* The group stop (Machine.jc_gseq) this thread has taken part in: one
      * later than this is still to be joined (signal.c, "group stop"). */
     u32 jc_seen;
@@ -118,6 +127,8 @@ typedef struct {
      * interrupted -- no entry stop, no filter, its number and orig_x0
      * (syscall_dispatch). */
     u8  sc_exit_owed, sc_seen, sc_resume;
+    u8  sc_chld_open;         /* this call waited under a mask of its own that
+                               * lets SIGCHLD through (sig_chld_stolen) */
     u64 sc_wait_t0;           /* CLOCK_MONOTONIC ns this attempt began to wait
                                * (syscall_wait_begin); 0 = not a timed wait */
     u64 sc_waited_ns;         /* how long earlier attempts at this same call

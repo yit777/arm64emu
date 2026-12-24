@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/statfs.h>
@@ -81,11 +85,12 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
                                  * killed under PTRACE_O_EXITKILL */
     shm_detach_all(m);          /* drop this process's shm attaches (nattch--) */
     sembroker_exit(m);          /* apply this process's SEM_UNDO adjustments */
-    tmpfs_session_cleanup(m);   /* session root only: drop emulated tmpfs trees */
     proctab_unregister((s32)getpid());
     ptrace_wake_waiters();      /* wake a parent polling in wait4 */
     diag_prof_flush(m);         /* ARM64EMU_PROF: the program's profile */
     jit_stats_flush();
+    tmpfs_session_leave();      /* the session's last process: its emulated
+                                 * tmpfs trees. Nothing may follow (path.c) */
     _exit(code);                /* terminates the whole process (all threads) */
 }
 
@@ -124,6 +129,10 @@ static void leader_park(CPU *c) {
     g_tls.sc_ret_eintr = 0;   /* exit(2) is not a syscall to be restarted */
     while (__atomic_load_n(&m->leader_parked, __ATOMIC_ACQUIRE)) {
         if (guest_stop_pending(m)) { guest_stop_point(c); continue; }
+        /* A sibling's fork holds the group here too: with every signal
+         * blocked there is no kicking this thread, so the fork wakes it on
+         * the word below instead (fork_quiesce). */
+        fork_gate_pass(m);
         /* Sleep on the very counter guest_stop_pending reads. FUTEX_WAIT
          * rechecks the value itself, so a bump landing between the test above
          * and this call returns EAGAIN instead of sleeping through it: no
@@ -305,14 +314,6 @@ u32 cred_euid(const struct Machine *m) {
 
 static int cred_priv(const Cred *cr) { return cr->euid == 0; }
 
-/* Is `v` one of the current real/effective/saved ids? (unprivileged constraint) */
-static int in_uset(const Cred *cr, u32 v) {
-    return v == cr->ruid || v == cr->euid || v == cr->suid;
-}
-static int in_gset(const Cred *cr, u32 v) {
-    return v == cr->rgid || v == cr->egid || v == cr->sgid;
-}
-
 SYSDEF(getuid) {
     (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     if (!c->m->fake_id) return (u64)getuid();
@@ -387,10 +388,24 @@ SYSDEF(set_tid_address) {
  * threads execve's de_thread calls out. A thread enters at its start
  * (thread_entry; chroot_main() for the first) and leaves at its exit -- a main
  * thread parked after its own exit(2) stays, as the kernel's zombie leader
- * stays a task -- and a fork child keeps only itself. */
+ * stays a task -- and a fork child keeps only itself. `fheld` is the hold of
+ * a sibling's fork the thread is parked for (fork_gate_pass), 0 for none.
+ *
+ * A thread that has left on its way out is still a host thread for a while:
+ * it runs the rest of thread_entry and then its libc's own thread exit (TLS
+ * destructors, free, the libc's list of threads), every bit as able to be
+ * caught inside the libc by a sibling's fork as a running one. So it moves
+ * from the registry to `thr_gone`, which such a fork waits on until the host
+ * has no such task (fork_quiesce), and which is pruned of the ones it no
+ * longer has whenever it is looked at. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ThrEnt { s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; } *thr_tab;
+static struct ThrEnt {
+    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; u32 fheld;
+} *thr_tab;
 static int thr_n, thr_cap;
+#define THR_GONE_MAX 64
+static s32 thr_gone[THR_GONE_MAX];
+static int thr_gone_n;
 
 void thr_locks_take(void)   { pthread_mutex_lock(&thr_lock); }
 void thr_locks_drop(void)   { pthread_mutex_unlock(&thr_lock); }
@@ -408,6 +423,7 @@ static struct ThrEnt *thr_ent(s32 tid) {
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
     e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0;
+    e->fheld = 0;
     return e;
 }
 
@@ -419,11 +435,43 @@ void thr_reg_add(s32 tid, u32 pers) {
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
 
-void thr_reg_del(s32 tid) {
+/* thr_gone, less the threads the host no longer has -- or has again under
+ * the same tid as a guest thread the registry holds, which a new thread can
+ * only be once the old one is gone. Caller holds thr_lock. Returns how many
+ * are left that are not the calling thread: one on its own way out (a
+ * broker spawned from its exit path) is no thread it can wait for. */
+static int thr_gone_prune(void) {
+    pid_t pid = getpid();
+    s32 self = g_tls.tid;
+    int n = 0;
+    for (int i = 0; i < thr_gone_n;) {
+        s32 t = thr_gone[i];
+        int alive = !(syscall(SYS_tgkill, pid, (pid_t)t, 0) != 0 && errno == ESRCH);
+        for (int j = 0; alive && j < thr_n; j++)
+            if (thr_tab[j].tid == t) alive = 0;
+        if (!alive) { thr_gone[i] = thr_gone[--thr_gone_n]; continue; }
+        if (t != self) n++;
+        i++;
+    }
+    return n;
+}
+
+/* A thread on its way out (thread_entry): out of the registry and into
+ * thr_gone, in one step under the lock a fork's look at both takes, and the
+ * fork told to look again. Past the 64 the list holds -- threads that have
+ * all left and are all still running a libc's exit at once -- a thread goes
+ * unwatched, which is what every thread was before. */
+void thr_reg_leave(s32 tid) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     for (int i = 0; i < thr_n; i++)
         if (thr_tab[i].tid == tid) { thr_tab[i] = thr_tab[--thr_n]; break; }
+    if (thr_gone_n == THR_GONE_MAX) thr_gone_prune();
+    if (thr_gone_n < THR_GONE_MAX) thr_gone[thr_gone_n++] = tid;
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    g_tls.fork_left = 1;
+    __atomic_add_fetch(&g_machine.fork_arrive, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &g_machine.fork_arrive, FUTEX_WAKE_PRIVATE, INT_MAX,
+            NULL, NULL, 0);
 }
 
 void thr_reg_set_pers(s32 tid, u32 pers) {
@@ -614,6 +662,7 @@ void robust_list_exit_group(CPU *c) {
 void thr_fork_child(void) {
     pthread_mutex_init(&thr_lock, NULL);
     thr_n = 0;
+    thr_gone_n = 0;   /* the parent's leavers are no threads of ours */
     thr_reg_add(g_tls.tid, g_tls.personality);
     if (g_tls.robust_head) robust_tab_set(g_tls.tid, g_tls.robust_head);
 }
@@ -807,6 +856,9 @@ typedef struct {
      * creator is untraced or thread creation is not followed. */
     s32 pt_tracer, pt_tracer_tid;
     u32 pt_options, pt_seize;
+    s32 pt_hold;              /* followed: 1 until the creator's event stop is
+                               * out, the new thread's own first stop waiting
+                               * for it (ptrace_report_clone) */
     pthread_t host;
 } GThread;
 
@@ -876,8 +928,7 @@ static void *thread_entry(void *arg) {
     c->host_fzmode = HOST_FZMODE_UNKNOWN;
     c->icount = 0;              /* its own count (--max-insn), from its start */
     sig_sync_host_mask(c->m);   /* the creator's mask, as clone gives it -- the
-                                 * host thread inherited the creator's host
-                                 * mask, gate bits and all; make it this one's */
+                                 * host thread started with everything held */
     if (t->flags & G_CLONE_SETTLS) c->tpidr[0] = t->tls;
     /* CLONE_CHILD_SETTID / CLONE_PARENT_SETTID: the kernel stores the new tid
      * before the child runs AND before clone returns in the creator; write
@@ -906,7 +957,7 @@ static void *thread_entry(void *arg) {
      * this thread after the wake. */
     __atomic_store_n(t->start_tid, tid, __ATOMIC_RELEASE);
     syscall(SYS_futex, (s32 *)t->start_tid, 1 /*FUTEX_WAKE*/, 1, NULL, NULL, 0);
-    ptrace_thread_child_stop(c);
+    ptrace_thread_child_stop(c, &t->pt_hold);
     emu_loop(c);
     /* Thread exited via exit()/exit_group(): CLONE_CHILD_CLEARTID wakes
      * joiners. A tracer is a task, so what this thread traced is released
@@ -934,7 +985,7 @@ static void *thread_entry(void *arg) {
     robust_list_exit_self(c);   /* its robust futexes, before the tid clear */
     as_thread_exit(&m->as);
     proctab_sigblk_thread_exit(g_tls.tid);
-    thr_reg_del(g_tls.tid);
+    thr_reg_leave(g_tls.tid);   /* ...watched by a fork until it is gone */
     sig_jc_left();              /* a group stop it had yet to take part in */
     if (g_tls.clear_child_tid) futex_wake_addr(c, g_tls.clear_child_tid);
     /* Last thread of a group whose main thread has already parked: nobody else
@@ -1093,6 +1144,7 @@ void vfork_fork_child(void) {
 static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
     struct Machine *m = c->m;
     for (;;) {
+        fork_gate_pass(m);   /* a sibling's fork: held here, then on waiting */
         u32 st = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
         if (st == VF_DATA) {
             u32 len = b->len > VF_DATA_MAX ? VF_DATA_MAX : b->len;
@@ -1148,7 +1200,9 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * and a wait sees it only under __WCLONE (or __WALL), while a wait without
  * either sees only the others (eligible_child). A guest process is a host fork,
  * whose exit signal is always SIGCHLD, so the host knows none of this: its
- * SIGCHLD comes for every child, and its waits see them all alike.
+ * SIGCHLD comes for every child, and its waits see them all alike. Nor is the
+ * host asked with __WALL, then, which selects nothing more there, and which a
+ * kernel before 4.7 refuses in waitid (EINVAL) (host_wait_opts).
  *
  * So a parent keeps a table of its children -- every one, ordinary ones too,
  * for the waits below -- and consults it where the difference shows:
@@ -1178,10 +1232,23 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * death like an ordinary child where the parent asks for that, though the
  * waits still take it for the clone child it is (ck_notice_sig).
  *
- * The table is a shared page, made at the process's first fork, so that each
- * child enters ITSELF before it runs a guest instruction: its death, and so
- * its SIGCHLD, cannot come before its entry, however the parent's threads are
- * scheduled -- nor can a wait for any child miss it. A reaped clone child's
+ * An entry is claimed by the parent before the host fork, with all there is to
+ * know but the pid (CK_BORN), and made live by whichever side of the fork
+ * gets there first: the table is a shared page, made at the process's first
+ * fork, so a child enters its own pid before it runs a guest instruction, and
+ * its death, and so its SIGCHLD, does not come before its entry however the
+ * parent's threads are scheduled -- nor can a wait for any child miss it. A
+ * child killed before it got that far is entered by the parent, before any
+ * other thread of the guest's goes on, and the SIGCHLD watcher, which the fork
+ * lets go a moment earlier, asks about a SIGCHLD that names nobody once the
+ * child being born is known (clonekid_unknown). The counts are the parent's
+ * alone, which survives the fork. A child used to do all of it, claim
+ * included: one killed the moment it was born was then no clone child to
+ * anyone -- its death came as a SIGCHLD -- and was counted as being born ever
+ * after, a child to every wait; and two born at once, late in a process that
+ * has reaped a table's worth of them, went for the same entry, of which the
+ * loser had none (tests/arm64emu/chroot/fixtures/clonebirth.c). A reaped clone
+ * child's
  * entry stays, marked, because its SIGCHLD may still be on its way to a
  * thread when a wait reaps it; a new child under the same pid clears it, and
  * a child that needs a slot takes the oldest such one. An ordinary child's
@@ -1196,23 +1263,33 @@ static void vfork_parent_wait(CPU *c, struct VforkBox *b, pid_t child) {
  * pidfd probe is the everyday clone child: a CLONE_PIDFD vfork child with exit
  * signal 0, waited for through its pidfd with __WCLONE. */
 #define CK_MAX 256
-enum { CK_FREE = 0, CK_CLAIMING, CK_LIVE, CK_REAPED };
+enum { CK_FREE = 0, CK_CLAIMING, CK_BORN, CK_LIVE, CK_REAPED };
 /* `sig` SIGCHLD is an ordinary child, anything else a clone child; `pgen`
  * the parent's image_gen when it was forked (ck_notice_sig); `told` its
- * death's notice has gone (clonekid_tell). */
+ * death's notice has gone (clonekid_tell) -- or, of a child whose notice is
+ * SIGCHLD, while the watcher runs: 1 when a SIGCHLD of the guest's accounts
+ * for the death, its own or one it went behind, and 2 when one was sent for it
+ * here, the host's having gone behind one that was none of the guest's, so
+ * that the host's, should it come after all, is a second (clonekid_chld_next,
+ * ck_chld_owed). */
 struct CloneKid { s32 pid; s32 sig; u32 state; u32 age; u32 pgen; u32 told; };
 struct CloneKids {
     u32 age;                     /* reap counter: the oldest reaped slot goes first */
-    u32 nlive;                   /* clone children in CK_LIVE, for the fast paths */
+    u32 nlive;                   /* clone children in CK_LIVE, for the fast
+                                  * paths; `nborn` until the parent counts one
+                                  * (ck_clones) */
     u32 nbirth;                  /* children with a death signal of their own
-                                  * forked but not yet entered: SIGCHLD must be
-                                  * caught for them already (clonekids_signalling) */
-    u32 nborn;                   /* every clone child forked but not yet entered:
-                                  * the host must not reap it at its death
-                                  * already (clonekids_any) */
-    u32 nordborn;                /* ordinary children forked but not yet
-                                  * entered: a wait for any child must count
-                                  * them already (ck_waitid_any) */
+                                  * being forked: SIGCHLD must be caught for
+                                  * them already (clonekids_signalling) */
+    u32 nborn;                   /* every clone child being forked: the host
+                                  * must not reap it at its death already
+                                  * (clonekids_any) */
+    u32 nordborn;                /* ordinary children being forked: a wait for
+                                  * any child must count them already
+                                  * (ck_waitid_any) */
+    u32 nmade;                   /* the host fork is being made, or has been and
+                                  * its child is not entered by us yet
+                                  * (clonekid_unknown) */
     u32 lost;                    /* an ordinary child found no slot: the table
                                   * no longer holds every child */
     struct CloneKid e[CK_MAX];
@@ -1235,9 +1312,9 @@ static int ck_notice_sig(const struct CloneKid *k) {
     return k->sig;
 }
 
-/* This process's table, made before its first child is forked (the child
- * enters itself into it). Under task_lock: two threads forking at once must
- * not each map one. */
+/* This process's table, made before its first child is forked (which needs an
+ * entry by then). Under task_lock: two threads forking at once must not each
+ * map one. */
 static struct CloneKids *clonekids_ensure(struct Machine *m) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
     if (t) return t;
@@ -1263,8 +1340,9 @@ static int ck_drop_stale(struct CloneKid *k) {
                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-/* A child of this exit signal forked (+1, by the parent, before the fork) or
- * entered, or never born (-1). */
+/* A child of this exit signal is being forked (+1), or has been and is in the
+ * table, or was never born (-1): the parent's to say, before the fork and
+ * after it. */
 static void ck_birth(struct CloneKids *t, int exitsig, int d) {
     if (!t) return;
     if (exitsig == SIGCHLD) {
@@ -1275,30 +1353,36 @@ static void ck_birth(struct CloneKids *t, int exitsig, int d) {
     __atomic_add_fetch(&t->nborn, (u32)d, __ATOMIC_ACQ_REL);
 }
 
-/* Child side: enter ourselves into the table the parent made. */
-static void clonekid_enter(struct Machine *m, int exitsig) {
+/* Has the process a clone child, one being forked included? */
+static int ck_clones(struct CloneKids *t) {
+    return __atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE);
+}
+
+static int ck_take(struct CloneKid *k, u32 from) {
+    return __atomic_load_n(&k->state, __ATOMIC_RELAXED) == from &&
+           __atomic_compare_exchange_n(&k->state, &from, CK_CLAIMING, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+/* Parent side, before the fork: an entry for the child about to be made. Its
+ * number, or -1 where there is none to be had. Another thread may be forking
+ * too, and take the entry chosen here first: then the next one. */
+static int clonekid_claim(struct Machine *m, int exitsig) {
     struct CloneKids *t = m->clonekids;
-    if (!t) return;                            /* the parent could not map one */
+    if (!t) return -1;                         /* the page could not be mapped */
     int slot = -1;
-    for (int i = 0; i < CK_MAX && slot < 0; i++) {
-        u32 f = CK_FREE;
-        if (__atomic_compare_exchange_n(&t->e[i].state, &f, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            slot = i;
-    }
-    /* Full: an ordinary sibling's entry whose pid is gone altogether -- it
-     * was reaped where no wait saw it, and nothing now has the number. */
+    for (int i = 0; i < CK_MAX && slot < 0; i++)
+        if (ck_take(&t->e[i], CK_FREE)) slot = i;
+    /* Full: an ordinary child's entry whose pid is gone altogether -- it was
+     * reaped where no wait saw it, and nothing now has the number. */
     for (int i = 0; i < CK_MAX && slot < 0; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
-            k->sig != SIGCHLD || kill((pid_t)k->pid, 0) == 0 || errno != ESRCH)
-            continue;
-        u32 l = CK_LIVE;
-        if (__atomic_compare_exchange_n(&k->state, &l, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) == CK_LIVE && k->sig == SIGCHLD &&
+            kill((pid_t)k->pid, 0) != 0 && errno == ESRCH && ck_take(k, CK_LIVE))
             slot = i;
     }
-    if (slot < 0) {
+    while (slot < 0) {
         /* ...then the reaped one reaped longest ago, whose SIGCHLD has surely
          * been taken by now. */
         int best = -1;
@@ -1309,59 +1393,128 @@ static void clonekid_enter(struct Machine *m, int exitsig) {
                 best = i;
                 best_age = t->e[i].age;
             }
-        u32 r = CK_REAPED;
-        if (best >= 0 &&
-            __atomic_compare_exchange_n(&t->e[best].state, &r, CK_CLAIMING, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            slot = best;
+        if (best < 0) break;
+        if (ck_take(&t->e[best], CK_REAPED)) slot = best;
     }
     if (slot < 0) {
         if (exitsig == SIGCHLD) {
             __atomic_store_n(&t->lost, 1, __ATOMIC_RELEASE);   /* clonekid_wait_note */
-            return;
+            return -1;
         }
         static const char msg[] = "arm64emu: too many clone children at once; "
                                   "one reports its death with SIGCHLD\n";
         emu_notice(msg, sizeof msg - 1);
-        return;
+        return -1;
     }
-    t->e[slot].pid = (s32)getpid();
-    t->e[slot].sig = exitsig;
-    t->e[slot].pgen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);   /* the parent's */
-    t->e[slot].told = 0;
-    if (exitsig != SIGCHLD) __atomic_add_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&t->e[slot].state, CK_LIVE, __ATOMIC_RELEASE);
+    struct CloneKid *k = &t->e[slot];
+    k->pid = 0;
+    k->sig = exitsig;
+    k->pgen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);
+    k->told = 0;
+    __atomic_store_n(&k->state, CK_BORN, __ATOMIC_RELEASE);
+    return slot;
 }
 
-/* Every fork child, first thing, in its parent's table (inherited, shared):
- * an entry under our pid is stale now -- a reaped clone child's, or an
- * ordinary child's nobody saw reaped: the pid is ours, and the SIGCHLD our
- * death sends is ours -- and we enter ourselves. Both before any guest code,
- * so before this child can die. Then the parent's table is dropped: it is not
- * ours to add our own children to. */
-static void clonekids_child_start(struct Machine *m, int exitsig) {
-    struct CloneKids *t = m->clonekids;
-    if (!t) return;
-    s32 me = (s32)getpid();
+/* Both sides, after the fork: the entry claimed for child `pid` is its. Any
+ * other under that pid is stale now -- a reaped clone child's, or an ordinary
+ * child's nobody saw reaped: the pid is this child's, and so is the SIGCHLD its
+ * death sends. */
+static void clonekid_enter(struct CloneKids *t, int slot, s32 pid) {
     for (int i = 0; i < CK_MAX; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->pid, __ATOMIC_RELAXED) != me) continue;
+        if (i == slot || __atomic_load_n(&k->pid, __ATOMIC_RELAXED) != pid) continue;
         u32 r = CK_REAPED;
         if (!__atomic_compare_exchange_n(&k->state, &r, CK_FREE, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
             k->sig == SIGCHLD)
             ck_drop_stale(k);
     }
-    clonekid_enter(m, exitsig);
+    if (slot < 0) return;
+    u32 b = CK_BORN;
+    __atomic_store_n(&t->e[slot].pid, pid, __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n(&t->e[slot].state, &b, CK_LIVE, false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static void ck_tell(struct CloneKid *k, int quick);
+static int ck_dead_untold(const struct CloneKid *k, int chld, siginfo_t *x, KRusage *ru);
+static u64 ck_times(const KRusage *ru);
+
+/* The SIGCHLD of dead child `k`, `pid`, is owed to the guest unless one it got
+ * accounts for it: with every one the host sent judged (sig_chld_sync), a
+ * death still not accounted for went behind one that was none of the guest's,
+ * where nobody looked for it -- no zombie any more, a wait having reaped it
+ * first, or in no table yet. Ordinary context. */
+static void ck_chld_owed(struct CloneKid *k, s32 pid, int code, int status, u64 times) {
+    if (!sig_chld_watched() || __atomic_load_n(&k->told, __ATOMIC_ACQUIRE)) return;
+    sig_chld_sync();
+    u32 z = 0;
+    if (__atomic_load_n(&k->pid, __ATOMIC_ACQUIRE) == pid &&
+        __atomic_compare_exchange_n(&k->told, &z, 2, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        sig_send_chld_late(code, status, pid, times);
+}
+
+/* An ordinary child just forked, with everything let go again: dead already,
+ * maybe, and its SIGCHLD gone behind another before it was in the table. */
+static void clonekid_chld_born(struct CloneKids *t, int slot) {
+    siginfo_t x;
+    KRusage ru;
+    if (t && slot >= 0 && sig_chld_watched() && ck_dead_untold(&t->e[slot], 1, &x, &ru) > 0)
+        ck_chld_owed(&t->e[slot], (s32)x.si_pid, x.si_code, x.si_status, ck_times(&ru));
+}
+
+/* The parent, once the host fork has returned `pid` (-1: no child), with the
+ * other guest threads still held: the child's entry, if the child has not made
+ * it yet, and the counts. */
+static void clonekid_forked(struct CloneKids *t, int slot, int exitsig, s32 pid) {
+    if (!t) return;
+    if (pid > 0) {
+        clonekid_enter(t, slot, pid);
+        __atomic_sub_fetch(&t->nmade, 1, __ATOMIC_ACQ_REL);
+        if (slot >= 0 && exitsig != SIGCHLD)
+            __atomic_add_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
+    } else if (slot >= 0) {
+        __atomic_store_n(&t->e[slot].state, CK_FREE, __ATOMIC_RELEASE);
+    }
     ck_birth(t, exitsig, -1);
+    /* Dead already, its SIGCHLD gone behind another child's that was taken
+     * while this one was in no table yet: nobody else will say so. */
+    if (pid > 0 && slot >= 0) ck_tell(&t->e[slot], 0);
+}
+
+/* Every fork child, first thing, in its parent's table (inherited, shared):
+ * before any guest code, so before this child can die of its own. Then the
+ * parent's table is dropped: it is not ours to add our own children to. */
+static void clonekids_child_start(struct Machine *m, int slot) {
+    struct CloneKids *t = m->clonekids;
+    if (!t) return;
+    clonekid_enter(t, slot, (s32)getpid());
     m->clonekids = NULL;
     munmap(t, sizeof *t);
+}
+
+/* A child has just been forked, and `pid` is nobody the table has: it may be
+ * that child, killed before it could enter itself. The count is looked at
+ * first: a child is in the table before it leaves it. Only from the host fork
+ * on, when the forking thread waits for nobody: before it, it waits for the
+ * others to hold, one of which may be waiting for who asks here -- and a pid
+ * nobody knows is no rarity, an ordinary child's entry going as it is
+ * reaped. */
+int clonekid_unknown(s32 pid) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !__atomic_load_n(&t->nmade, __ATOMIC_ACQUIRE)) return 0;
+    for (int i = 0; i < CK_MAX; i++) {
+        u32 st = __atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE);
+        if ((st == CK_LIVE || st == CK_REAPED) && t->e[i].pid == pid) return 0;
+    }
+    return 1;
 }
 
 /* Has this process a clone child it has not reaped? */
 static int clonekids_live(struct Machine *m) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    return t && __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) != 0;
+    return t && ck_clones(t);
 }
 
 /* The live entry for child `pid`, of either kind, or NULL. */
@@ -1378,7 +1531,7 @@ static struct CloneKid *ck_entry(struct Machine *m, s32 pid) {
 /* The live entry for `pid` if it is a clone child, or NULL. */
 static struct CloneKid *clonekid_live(struct Machine *m, s32 pid) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    if (!t || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return NULL;
+    if (!t || !ck_clones(t)) return NULL;
     for (int i = 0; i < CK_MAX; i++)
         if (__atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE) == CK_LIVE &&
             t->e[i].pid == pid && t->e[i].sig != SIGCHLD)
@@ -1393,22 +1546,29 @@ static struct CloneKid *clonekid_live(struct Machine *m, s32 pid) {
  * a child found gone, of whose death nothing is known -- is the notice's to
  * send if nobody sent it yet: a wait can get to the child before its
  * SIGCHLD has been taken from the host, and the kernel's notice went at the
- * death, before any wait could see it. */
+ * death, before any wait could see it. So with a SIGCHLD nobody can find any
+ * more (ck_chld_owed); an entry one was sent for stays as a clone child's
+ * does, for the host's own. */
 static void clonekid_reaped(struct Machine *m, s32 pid, int code, int status, u64 times) {
     struct CloneKid *k = ck_entry(m, pid);
     if (!k) return;
-    if (k->sig == SIGCHLD) { ck_drop_stale(k); return; }
     int es = ck_notice_sig(k);
+    if (code > 0 && es == SIGCHLD) ck_chld_owed(k, pid, code, status, times);
+    if (k->sig == SIGCHLD && __atomic_load_n(&k->told, __ATOMIC_ACQUIRE) != 2) {
+        ck_drop_stale(k);
+        return;
+    }
     u32 z = 0;
     if (code > 0 && ck_signals(es) &&
         __atomic_compare_exchange_n(&k->told, &z, 1, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        sig_send_clone_notice(es, code, status, pid, times);
+        sig_send_clone_notice(es, code, status, pid, times, 0);
     struct CloneKids *t = m->clonekids;
     k->age = __atomic_add_fetch(&t->age, 1, __ATOMIC_RELAXED);
     u32 l = CK_LIVE;
     if (!__atomic_compare_exchange_n(&k->state, &l, CK_REAPED, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ||
+        k->sig == SIGCHLD)
         return;
     __atomic_sub_fetch(&t->nlive, 1, __ATOMIC_ACQ_REL);
     sig_host_update(m, SIGCHLD);   /* maybe the last, of either kind */
@@ -1418,7 +1578,7 @@ int clonekids_signalling(void) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
     if (!t) return 0;
     if (__atomic_load_n(&t->nbirth, __ATOMIC_ACQUIRE)) return 1;
-    if (!__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return 0;
+    if (!ck_clones(t)) return 0;
     for (int i = 0; i < CK_MAX; i++)
         if (__atomic_load_n(&t->e[i].state, __ATOMIC_ACQUIRE) == CK_LIVE &&
             ck_signals(ck_notice_sig(&t->e[i])))
@@ -1428,8 +1588,7 @@ int clonekids_signalling(void) {
 
 int clonekids_any(void) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
-    return t && (__atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE) ||
-                 __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE));
+    return t && ck_clones(t);
 }
 
 int clonekid_exit_signal(s32 pid) {
@@ -1461,48 +1620,132 @@ int clonekid_tell(s32 pid) {
     return 1;
 }
 
-void clonekids_tell_dead(void) {
+/* Is `k` a child that is dead, with its notice still to send: a clone child's
+ * own signal or, `chld`, a SIGCHLD? A look that takes nothing -- with the
+ * zombie's accounting, which waitid's siginfo does not carry: its own and its
+ * reaped children's, where the kernel's notice has its own alone. Not one that
+ * a tracer has to collect first, whose notice is not due before its release
+ * (signal.c, chld_released). -1 for one that is no child of ours any more. */
+static int ck_dead_untold(const struct CloneKid *k, int chld, siginfo_t *x, KRusage *ru) {
+    if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
+        __atomic_load_n(&k->told, __ATOMIC_ACQUIRE))
+        return 0;
+    int es = ck_notice_sig(k);
+    if (chld ? es != SIGCHLD : !ck_signals(es)) return 0;
+    s32 pid = k->pid;
+    memset(x, 0, sizeof *x);
+    memset(ru, 0, sizeof *ru);
+    if (syscall(SYS_waitid, P_PID, (id_t)pid, x, WEXITED | WNOHANG | WNOWAIT, ru) != 0)
+        return errno == ECHILD ? -1 : 0;
+    return x->si_pid == pid && !ptrace_death_held(pid, 0) &&
+           (proctab_jc_art(pid) & (JCA_DEATH_HELD | JCA_DEATH_FREE)) != JCA_DEATH_HELD;
+}
+
+/* A zombie's CPU time as a notice packs it (sig_cld_times_tv). */
+static u64 ck_times(const KRusage *ru) {
+    u64 ut = (u64)ru->utime_sec * 100 + (u64)ru->utime_usec / 10000;
+    u64 st = (u64)ru->stime_sec * 100 + (u64)ru->stime_usec / 10000;
+    return (ut > 0xffffffffu ? 0xffffffffu : ut) << 32 | (st > 0xffffffffu ? 0xffffffffu : st);
+}
+
+/* The children from entry `i` on that are dead and whose SIGCHLD nothing
+ * accounts for yet: accounted for now, and the next such zombie's death in `x`
+ * and `ru`, with the entry to go on from; 0 when there is none left. `owed`,
+ * because the guest is about to be sent one for it, a SIGCHLD that was none of
+ * its own having been taken; else by one it is getting. That one accounts for
+ * a child a wait has reaped just now as well; one owed is the wait's to send
+ * (ck_chld_owed). */
+int clonekid_chld_next(int i, int owed, siginfo_t *x, KRusage *ru) {
     struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
-    if (!t || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE)) return;
-    for (int i = 0; i < CK_MAX; i++) {
+    for (; t && i < CK_MAX; i++) {
         struct CloneKid *k = &t->e[i];
-        if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != CK_LIVE ||
-            __atomic_load_n(&k->told, __ATOMIC_ACQUIRE))
-            continue;
-        int es = ck_notice_sig(k);
-        if (!ck_signals(es)) continue;
-        /* A look that takes nothing -- with the zombie's accounting, which
-         * waitid's siginfo does not carry: its own and its reaped
-         * children's, where the kernel's notice has its own alone. */
-        siginfo_t x;
-        KRusage ru;
-        memset(&x, 0, sizeof x);
-        memset(&ru, 0, sizeof ru);
-        if (syscall(SYS_waitid, P_PID, (id_t)k->pid, &x,
-                    WEXITED | WNOHANG | WNOWAIT | __WALL, &ru) != 0 ||
-            x.si_pid != k->pid)
-            continue;
+        int dead = ck_dead_untold(k, 1, x, ru);
         u32 z = 0;
-        if (!__atomic_compare_exchange_n(&k->told, &z, 1, false,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        if (!dead || (dead < 0 && owed) ||
+            !__atomic_compare_exchange_n(&k->told, &z, owed ? 2 : 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ||
+            dead < 0)
             continue;
-        u64 ut = (u64)ru.utime_sec * 100 + (u64)ru.utime_usec / 10000;
-        u64 stt = (u64)ru.stime_sec * 100 + (u64)ru.stime_usec / 10000;
-        sig_send_clone_notice(es, x.si_code, x.si_status, k->pid,
-                              (ut > 0xffffffffu ? 0xffffffffu : ut) << 32 |
-                              (stt > 0xffffffffu ? 0xffffffffu : stt));
+        s32 pid = (s32)x->si_pid;
+        if (owed && (proctab_jc_art(pid) & JCA_DEATH_FREE) &&
+            (proctab_jc_art_or(pid, JCA_DEATH_TOLD) & JCA_DEATH_TOLD))
+            continue;   /* its release was told of (signal.c, chld_released) */
+        return i + 1;
     }
+    return 0;
+}
+
+/* The host's SIGCHLD for the death of `pid` is the guest's to have: 1, and the
+ * death is accounted for from here on, before whoever looks at the same moment
+ * finds it owed; 0 when one was sent for it here already. */
+int clonekid_chld_claim(s32 pid) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    for (int i = 0; t && i < CK_MAX; i++) {
+        struct CloneKid *k = &t->e[i];
+        u32 st = __atomic_load_n(&k->state, __ATOMIC_ACQUIRE), told = 0;
+        if ((st != CK_LIVE && st != CK_REAPED) || k->pid != pid) continue;
+        return ck_notice_sig(k) != SIGCHLD ||
+               __atomic_compare_exchange_n(&k->told, &told, 1, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+               told != 2;
+    }
+    return 1;
+}
+
+int clonekids_dead_untold(void) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !ck_clones(t)) return 0;
+    siginfo_t x;
+    KRusage ru;
+    for (int i = 0; i < CK_MAX; i++)
+        if (ck_dead_untold(&t->e[i], 0, &x, &ru) > 0) return 1;
+    return 0;
+}
+
+/* `k`'s notice, if it is a clone child that is dead and has none yet. */
+static void ck_tell(struct CloneKid *k, int quick) {
+    siginfo_t x;
+    KRusage ru;
+    u32 z = 0;
+    if (ck_dead_untold(k, 0, &x, &ru) <= 0 ||
+        !__atomic_compare_exchange_n(&k->told, &z, 1, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (sig_send_clone_notice(ck_notice_sig(k), x.si_code, x.si_status, (s32)x.si_pid,
+                              ck_times(&ru), quick) != 0 && quick)
+        /* No way to send it from a signal handler: whoever looks next. */
+        __atomic_store_n(&k->told, 0, __ATOMIC_RELEASE);
+    else if (proctab_jc_art((s32)x.si_pid) & JCA_DEATH_FREE)
+        proctab_jc_art_mark((s32)x.si_pid, JCA_DEATH_TOLD);   /* its release waits for it */
+}
+
+void clonekids_tell_dead(int quick) {
+    struct CloneKids *t = __atomic_load_n(&g_machine.clonekids, __ATOMIC_ACQUIRE);
+    if (!t || !ck_clones(t)) return;
+    for (int i = 0; i < CK_MAX; i++) ck_tell(&t->e[i], quick);
+}
+
+/* A wait's options as the host is to be asked them. To the host every child
+ * is an ordinary one, so __WALL selects there what no flag does, and goes, with
+ * the __WCLONE it overrides: a kernel before 4.7 refuses all three of __WALL,
+ * __WCLONE and __WNOTHREAD in waitid (EINVAL), which the waits here are made
+ * of (held_waitid, ck_waitid_any) -- a tracer's wait4(__WALL), the everyday
+ * one, failed there with EINVAL. What is left of the three reaches such a
+ * kernel still: __WCLONE alone, for a child that is not a clone child, and
+ * __WNOTHREAD. */
+static u32 host_wait_opts(u32 opts) {
+    return (opts & G_WALL) ? opts & ~(G_WALL | G_WCLONE) : opts;
 }
 
 /* Does a wait with these options find `pid`, as the kernel's eligible_child
  * decides? A clone child only under __WCLONE, any other child only without it;
  * __WALL finds both. `*host_opts` is what to ask the host with: to it every
- * child is an ordinary one, so __WCLONE must not reach it. */
+ * child is an ordinary one, so __WCLONE must not reach it (host_wait_opts). */
 static int clonekid_wait_ok(struct Machine *m, s32 pid, u32 opts, u32 *host_opts) {
-    *host_opts = opts;
+    *host_opts = host_wait_opts(opts);
     struct CloneKid *k = clonekid_live(m, pid);
     if (!k) return 1;                          /* the host decides alike */
-    *host_opts = opts & ~G_WCLONE;
+    *host_opts &= ~G_WCLONE;
     if (opts & G_WALL) return 1;
     return (opts & G_WCLONE) != 0;
 }
@@ -1512,7 +1755,7 @@ static int clonekid_wait_ok(struct Machine *m, s32 pid, u32 opts, u32 *host_opts
  * (it holds every child)? Then ck_waitid_any answers it. */
 static int ck_wait_any_here(struct Machine *m, u32 opts) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    return t && !(opts & G_WALL) && __atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) &&
+    return t && !(opts & G_WALL) && ck_clones(t) &&
            !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE);
 }
 
@@ -1520,7 +1763,7 @@ static int ck_wait_any_here(struct Machine *m, u32 opts) {
  * (see above), and the host is asked as it always was. Once per process. */
 static void clonekid_wait_note(struct Machine *m, u32 opts) {
     struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-    if (!t || (opts & G_WALL) || !__atomic_load_n(&t->nlive, __ATOMIC_ACQUIRE) ||
+    if (!t || (opts & G_WALL) || !ck_clones(t) ||
         !__atomic_load_n(&t->lost, __ATOMIC_ACQUIRE))
         return;
     static char warned;
@@ -1574,12 +1817,12 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
     int nap_ms = 10;
     for (;;) {
         struct CloneKids *t = __atomic_load_n(&m->clonekids, __ATOMIC_ACQUIRE);
-        /* A child forked and not yet entered is one all the same: the
-         * kernel's wait finds it the moment fork returns. Counted before the
-         * table is looked at: a child enters itself (CK_LIVE) before it drops
-         * the count, so one entering while the table is looked at is in the
-         * one or the other -- counted after, it could be in neither, and the
-         * wait ECHILD with that child alive. */
+        /* A child being forked is one all the same: the kernel's wait finds it
+         * the moment fork returns. Counted before the table is looked at: a
+         * child is entered (CK_LIVE) before the count drops, so one entered
+         * while the table is looked at is in the one or the other -- counted
+         * after, it could be in neither, and the wait ECHILD with that child
+         * alive. */
         int any = t &&
             (((opts & (G_WALL | G_WCLONE)) && __atomic_load_n(&t->nborn, __ATOMIC_ACQUIRE)) ||
              ((opts & G_WALL || !(opts & G_WCLONE)) &&
@@ -1626,7 +1869,7 @@ static int ck_waitid_any(struct Machine *m, int idtype, s32 id, siginfo_t *si,
         siginfo_t w;
         memset(&w, 0, sizeof w);
         int kinds = hopts & (WEXITED | WSTOPPED | WCONTINUED | (int)G_WNOTHREAD);
-        if (syscall(SYS_waitid, P_ALL, 0, &w, kinds | WNOWAIT | __WALL, NULL) < 0) {
+        if (syscall(SYS_waitid, P_ALL, 0, &w, kinds | WNOWAIT, NULL) < 0) {
             if (errno == ECHILD) continue;     /* gone meanwhile: look again */
             return -1;                         /* EINTR: the caller's to handle */
         }
@@ -1803,6 +2046,43 @@ static long host_pidfd_open(s32 pid, int flags) {
 #endif
 }
 
+/* Pidfds on a host that makes them but has not the calls that came after:
+ * waitid's P_PIDFD (5.4) and pidfd_getfd (5.6) -- Android's 4.19, with
+ * pidfd_open and pidfd_send_signal backported for its lmkd, refuses the
+ * idtype EINVAL and the call ENOSYS. Each is served from what the
+ * descriptor names (fdinfo's Pid:, which that backport shows): the wait as
+ * one for the pid (sys_waitid), the descriptor by the target's own emulator
+ * (pidfd_getfd_relay). Asked once: a host with P_PIDFD looks the descriptor
+ * up before anything else, and a number nothing can be open at is EBADF
+ * there. ARM64EMU_PIDFD_FORCE_OLD makes any host such a one. */
+static int pidfd_force_old(void) {
+    static int v = -1;
+    int k = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (k < 0) {
+        k = getenv("ARM64EMU_PIDFD_FORCE_OLD") != NULL;
+        __atomic_store_n(&v, k, __ATOMIC_RELAXED);
+    }
+    return k;
+}
+
+static int host_waitid_pidfd(void) {
+    static int v = -1;
+    int k = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (k >= 0) return k;
+    if (pidfd_force_old()) {
+        k = 0;
+    } else {
+        int e = errno;
+        siginfo_t si;
+        long r = syscall(SYS_waitid, 3 /* P_PIDFD */, 0x7ffffff0, &si,
+                         WEXITED | WNOHANG, NULL);
+        k = !(r < 0 && errno == EINVAL);
+        errno = e;
+    }
+    __atomic_store_n(&v, k, __ATOMIC_RELAXED);
+    return k;
+}
+
 int pidfd_target(int fd, s32 *pid, int procdir_ok) {
     if (fd < 0) return -EBADF;
     char path[64], buf[1024];
@@ -1860,11 +2140,251 @@ SYSDEF(pidfd_open) {
     if (pid <= 0) return (u64)(s64)-EINVAL;
     if (!proctab_has_task(pid)) return (u64)(s64)-ESRCH;
     if (!proctab_has(pid)) return (u64)(s64)-EINVAL;   /* a thread, not a leader */
-    long lfd = host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
+    /* PIDFD_NONBLOCK is 5.10's, and a host before it -- Android's 4.19,
+     * pidfds backported -- refuses it EINVAL. It is the descriptor's
+     * O_NONBLOCK, which fcntl sets as well, and which the waits read
+     * (sys_waitid). */
+    long lfd = flags && pidfd_force_old() ? -EINVAL
+             : host_pidfd_open(pid, flags ? O_NONBLOCK : 0);
+    if (lfd == -EINVAL && flags) {
+        lfd = host_pidfd_open(pid, 0);
+        if (lfd >= 0) fcntl((int)lfd, F_SETFL, O_NONBLOCK);
+    }
     if (lfd < 0) return (u64)(s64)lfd;
     int fd = (int)lfd;
     if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     return (u64)fd;
+}
+
+/* ---- pidfd_getfd by the target's emulator ----
+ *
+ * pidfd_getfd hands over another process's descriptor: the same open file
+ * description, O_CLOEXEC. A host without the call (before 5.6: Android's
+ * 4.19 makes pidfds and has not this) cannot be asked for it, and nothing
+ * else names another process's open file description -- a re-open of
+ * /proc/<pid>/fd/N makes a new one, or none (a socket, an eventfd). The
+ * emulator running the target holds it, at the same number, and passes it
+ * as SCM_RIGHTS does. The asking thread listens on an abstract stream
+ * socket named for it (relay_addr: a thread asks one thing at a time) and
+ * kicks the target, naming itself and the descriptor in the kick's siginfo
+ * (PT_GETFD_MAGIC; si_pid and si_uid, which every host carries); the
+ * target's handler notes the request (pidfd_relay_note), and the target
+ * answers where a kick is served -- the run loop's boundary, an emulator
+ * wait, a ptrace or group stop it is parked in (pidfd_relay_serve) --
+ * connecting to the name and sending the descriptor, or the EBADF its
+ * absence is, with the number it was asked for. Each end checks the other
+ * (SO_PEERCRED): the target that the listener is the guest process that
+ * asked, the asker that the answer came from the target and is for the
+ * number it asked about. A kick is sent again while no answer comes (a
+ * target whose table of requests was full drops one), so an answer may come
+ * twice; the asker takes the first. A target that does not answer in
+ * RELAY_MS -- frozen by the host, where no kick is served -- is EAGAIN, a
+ * refusal the kernel never gives; one gone meanwhile is ESRCH, and a zombie
+ * EBADF (fget_task finds no table). The permission is the emulator's ptrace
+ * attach rule, any guest process's (the host's would be the same uid's). */
+#define RELAY_N  16
+#define RELAY_MS 5000
+
+/* The requests noted and not yet answered. `to` is 0 for a free entry, -1
+ * while a handler fills it, then the pid it was asked of -- which a fork
+ * child, inheriting the table, is not, and drops. */
+static struct { s32 to, tid, fd; } g_relay[RELAY_N];
+static u32 g_relay_due;
+
+/* The answer: the number asked about, and 0 with the descriptor, or the
+ * errno without one. */
+struct relay_msg { s32 fd, err; };
+
+static socklen_t relay_addr(struct sockaddr_un *a, s32 tid) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;   /* sun_path[0] NUL: abstract */
+    int n = snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64gfd.%u.%d",
+                     (unsigned)getuid(), (int)tid);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+
+void pidfd_relay_note(s32 tid, int fd) {
+    s32 me = (s32)syscall(SYS_getpid);
+    for (int i = 0; i < RELAY_N; i++) {
+        s32 z = 0;
+        if (!__atomic_compare_exchange_n(&g_relay[i].to, &z, -1, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            continue;
+        g_relay[i].tid = tid;
+        g_relay[i].fd = fd;
+        __atomic_store_n(&g_relay[i].to, me, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_relay_due, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    /* None free: dropped, and asked again (pidfd_getfd_relay re-kicks). */
+}
+
+/* One request: the descriptor, or EBADF, to the guest process that asked.
+ * Never waits on the asker: a connect its backlog has no room for, which
+ * only a duplicate answer can meet, is dropped. */
+static void relay_answer(s32 tid, int fd) {
+    s32 tg = proctab_has(tid) ? tid : proctab_task_tgid(tid);
+    if (tg <= 0 || !proctab_has(tg)) return;          /* no guest of ours asked */
+    int err = 0;
+    if (fd < 0 || fd >= guest_fd_ceiling() || path_held(fd) || fcntl(fd, F_GETFD) < 0)
+        err = EBADF;
+    struct sockaddr_un a;
+    socklen_t al = relay_addr(&a, tid);
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (s >= 0) {
+        struct ucred cr;
+        socklen_t cl = sizeof cr;
+        if (connect(s, (struct sockaddr *)&a, al) == 0 &&
+            getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+            (s32)cr.pid == tg && cr.uid == getuid()) {
+            struct relay_msg msg = { fd, err };
+            struct iovec iov = { &msg, sizeof msg };
+            union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cb;
+            struct msghdr mh;
+            memset(&mh, 0, sizeof mh);
+            memset(&cb, 0, sizeof cb);
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            if (!err) {
+                mh.msg_control = cb.b;
+                mh.msg_controllen = sizeof cb.b;
+                struct cmsghdr *ch = CMSG_FIRSTHDR(&mh);
+                ch->cmsg_level = SOL_SOCKET;
+                ch->cmsg_type = SCM_RIGHTS;
+                ch->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(ch), &fd, sizeof fd);
+            }
+            (void)sendmsg(s, &mh, MSG_NOSIGNAL);
+        }
+        close(s);
+    }
+    fdwin_leave();
+}
+
+void pidfd_relay_serve(void) {
+    if (!__atomic_load_n(&g_relay_due, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_relay_due, 0, __ATOMIC_RELEASE);
+    s32 me = (s32)getpid();
+    for (int i = 0; i < RELAY_N; i++) {
+        s32 to = __atomic_load_n(&g_relay[i].to, __ATOMIC_ACQUIRE);
+        if (to <= 0) continue;
+        s32 tid = g_relay[i].tid;
+        int fd = g_relay[i].fd;
+        if (!__atomic_compare_exchange_n(&g_relay[i].to, &to, 0, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            continue;   /* another thread of ours took it */
+        if (to == me) relay_answer(tid, fd);
+    }
+}
+
+/* The asking side: the new descriptor, or -errno. */
+static long pidfd_getfd_relay(CPU *c, s32 pid, int targetfd) {
+    if (proctab_zombie(pid)) return -EBADF;
+    if (pid == (s32)getpid()) {   /* one's own: a duplicate, as the kernel's is */
+        if (targetfd >= guest_fd_ceiling() || path_held(targetfd) ||
+            fcntl(targetfd, F_GETFD) < 0)
+            return -EBADF;
+        long nf = fcntl(targetfd, F_DUPFD_CLOEXEC, 0);
+        return nf < 0 ? -errno : nf;
+    }
+    s32 tid = (s32)g_tls.tid;
+    struct sockaddr_un a;
+    socklen_t al = relay_addr(&a, tid);
+    fdwin_enter();
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (l >= 0 && (bind(l, (struct sockaddr *)&a, al) < 0 || listen(l, 4) < 0)) {
+        close(l);
+        l = -1;
+    }
+    if (l >= 0) fdheld_add(l);
+    fdwin_leave();
+    if (l < 0) return -EAGAIN;   /* the name is taken: by no emulator of ours */
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = PTRACE_KICKSIG;
+    si.si_code = SI_QUEUE;
+    si.si_pid = (pid_t)tid;
+    si.si_uid = (uid_t)targetfd;
+    si.si_value.sival_int = PT_GETFD_MAGIC;
+    long res = 0;   /* 0: no answer yet */
+    u64 t0 = mono_ns() / 1000000, kicked = 0;
+    for (;;) {
+        u64 now = mono_ns() / 1000000;
+        if (!kicked || now - kicked >= 500) {   /* again, for a kick dropped */
+            if (syscall(SYS_rt_sigqueueinfo, (pid_t)pid, PTRACE_KICKSIG, &si) != 0) {
+                res = errno == ESRCH ? -ESRCH : -EAGAIN;
+                break;
+            }
+            kicked = now;
+        }
+        struct pollfd pf = { l, POLLIN, 0 };
+        if (poll(&pf, 1, 20) > 0) {
+            fdwin_enter();
+            int s = accept4(l, NULL, NULL, SOCK_CLOEXEC);
+            if (s >= 0) fdheld_add(s);
+            fdwin_leave();
+            if (s < 0) continue;
+            struct ucred cr;
+            socklen_t cl = sizeof cr;
+            struct relay_msg msg = { -1, 0 };
+            struct iovec iov = { &msg, sizeof msg };
+            union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cb;
+            struct msghdr mh;
+            memset(&mh, 0, sizeof mh);
+            memset(&cb, 0, sizeof cb);
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = cb.b;
+            mh.msg_controllen = sizeof cb.b;
+            int from = getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+                       (s32)cr.pid == pid && cr.uid == getuid();
+            /* The answer is sent with the connect, before the target goes
+             * on: only a peer that is no target of ours keeps it waiting. */
+            struct pollfd sp = { s, POLLIN, 0 };
+            ssize_t n = from && poll(&sp, 1, 1000) > 0
+                ? recvmsg(s, &mh, MSG_CMSG_CLOEXEC) : -1;
+            int got = -1;
+            for (struct cmsghdr *ch = n >= 0 ? CMSG_FIRSTHDR(&mh) : NULL; ch;
+                 ch = CMSG_NXTHDR(&mh, ch))
+                if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS &&
+                    ch->cmsg_len >= CMSG_LEN(sizeof(int)))
+                    memcpy(&got, CMSG_DATA(ch), sizeof got);
+            fdheld_close(s);
+            if (n == (ssize_t)sizeof msg && msg.fd == targetfd) {
+                if (msg.err) {
+                    if (got >= 0) close(got);
+                    res = -msg.err;
+                } else {
+                    res = got >= 0 ? got : -EBADF;
+                }
+                break;
+            }
+            if (got >= 0) close(got);   /* another request's: a late answer */
+            continue;
+        }
+        if (!proctab_has(pid)) { res = -ESRCH; break; }
+        if (proctab_zombie(pid)) { res = -EBADF; break; }
+        if (g_ptrace_kick) ptrace_service_kick(c);
+        fork_gate_pass(c->m);
+        /* Called out to a safepoint (execve's de_thread, exit_group): the
+         * thread goes there, and the call's result is nobody's. */
+        if (guest_stop_pending(c->m)) { res = -EINTR; break; }
+        if (mono_ns() / 1000000 - t0 > RELAY_MS) { res = -EAGAIN; break; }
+    }
+    fdheld_close(l);
+    if (res >= 0) {
+        /* The lowest free number, as the kernel's is: the listener's, maybe,
+         * which was ours while the answer came. */
+        long nf = fcntl((int)res, F_DUPFD_CLOEXEC, 0);
+        if (nf >= 0 && nf < res) {
+            close((int)res);
+            res = nf;
+        } else if (nf >= 0) {
+            close((int)nf);
+        }
+    }
+    return res;
 }
 
 /* pidfd_getfd(pidfd, targetfd, flags): a duplicate of another process's
@@ -1880,9 +2400,10 @@ SYSDEF(pidfd_open) {
  * asks what the kernel asks (ptrace_may_access, ATTACH_REALCREDS): a host
  * whose Yama scope admits no tracing of a non-descendant answers EPERM where
  * a kernel with the guest's own view might not. A host that has no
- * pidfd_getfd (before 5.6, or a seccomp filter over it) answers ENOSYS,
- * which its users probe for. The descriptor arrives as an SCM_RIGHTS one
- * does, of a class not known, which the memfd tier is told of. */
+ * pidfd_getfd (before 5.6, or a seccomp filter over it) answers ENOSYS, and
+ * the target's own emulator is asked instead (pidfd_getfd_relay). The
+ * descriptor arrives as an SCM_RIGHTS one does, of a class not known, which
+ * the memfd tier is told of. */
 SYSDEF(pidfd_getfd) {
     (void)a3; (void)a4; (void)a5;
     int pidfd = (int)(s32)a0, targetfd = (int)(s32)a1;
@@ -1894,19 +2415,26 @@ SYSDEF(pidfd_getfd) {
     if (targetfd < 0 || targetfd >= guest_fd_ceiling()) return (u64)(s64)-EBADF;
     /* That process's held descriptors are not open, to it (path.c). */
     if (path_held_of(pid, targetfd) > 0) return (u64)(s64)-EBADF;
+    /* The host's own call where it has one; where it has not (ENOSYS, a
+     * kernel before 5.6), the target's emulator, asked (pidfd_getfd_relay). */
+    static int host_none;
+    long lfd = -ENOSYS;
 #ifdef SYS_pidfd_getfd
-    sig_sigsys_expected(SYS_pidfd_getfd);
-    long lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
-    if (lfd < 0) return host_err();
+    if (!pidfd_force_old() && !__atomic_load_n(&host_none, __ATOMIC_RELAXED)) {
+        sig_sigsys_expected(SYS_pidfd_getfd);
+        lfd = syscall(SYS_pidfd_getfd, pidfd, targetfd, 0);
+        if (lfd < 0) lfd = -errno;
+        if (lfd == -ENOSYS) __atomic_store_n(&host_none, 1, __ATOMIC_RELAXED);
+    }
+#endif
+    if (lfd == -ENOSYS) lfd = pidfd_getfd_relay(c, pid, targetfd);
+    if (lfd < 0) return (u64)(s64)lfd;
     int fd = (int)lfd;
     if (!fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     mfd_track_close(fd);   /* a fresh number: no stale class */
+    ofd_track_close(fd);   /* ...nor description (the host's comes over: sys_ofd.c) */
     mfd_track_recv(fd);
     return (u64)fd;
-#else
-    (void)c;
-    return (u64)(s64)-ENOSYS;
-#endif
 }
 
 /* CLONE_PIDFD, before the fork: the descriptor the child's pidfd will be
@@ -2015,6 +2543,7 @@ SYSDEF(clone) {
             t->pt_tracer_tid = ptrace_self_tracer_tid();
             t->pt_options = ptrace_self_options();
             t->pt_seize = ptrace_self_seize();
+            t->pt_hold = 1;
         }
         /* Startup handshake: the guest tid is the new thread's real host tid
          * (see GThread), known only once it runs, so park here until
@@ -2029,21 +2558,28 @@ SYSDEF(clone) {
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
         as_thread_enter(&m->as);
+        /* Started with every signal held, as a process is (sig_hold_all): one
+         * caught before the thread's queue exists would be dropped. It opens
+         * its mask itself (thread_entry, sig_sync_host_mask). */
+        u64 held = sig_hold_all();
         int e = pthread_create(&t->host, &at, thread_entry, t);
+        sig_release(held);
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;
         while ((tid = __atomic_load_n(&start_tid, __ATOMIC_ACQUIRE)) == 0)
             syscall(SYS_futex, (s32 *)&start_tid, 0 /*FUTEX_WAIT*/, 0,
                     NULL, NULL, 0);
-        /* t may already be freed (thread ran and exited): don't touch it.
+        /* t may already be freed (thread ran and exited): don't touch it --
+         * but for pt_hold when the creation is followed, which keeps the
+         * thread, and so t, where it is until ptrace_report_clone clears it.
          * PARENT_SETTID was written by the thread itself pre-handshake (see
          * thread_entry) -- a creator-side store here could overwrite the
          * CLEARTID clear of a thread that already ran to completion. */
         /* Creator's clone event stop (before "returning" the new tid), so the
          * tracer learns it via PTRACE_GETEVENTMSG; the new thread's own
-         * initial stop is published independently by ptrace_thread_child_stop. */
-        if (pt_ev) ptrace_report_event(c, pt_ev, (u64)tid);
+         * initial stop follows it (ptrace_thread_child_stop). */
+        if (pt_ev) ptrace_report_clone(c, tid, &t->pt_hold);
         return (u64)tid;
     }
 
@@ -2126,18 +2662,19 @@ SYSDEF(clone) {
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (box == MAP_FAILED) { proctab_release(rsv); return (u64)(s64)-ENOMEM; }
     }
-    /* Every child enters itself into our table of them, which must exist
-     * before it does (see "clone children"). A clone child that is to report
-     * its death with a signal of its own needs SIGCHLD caught to turn into it
-     * -- from now, since a SIGCHLD at its default is discarded as it is sent,
-     * and this child might die before we run again; it drops the count itself
-     * once its entry is there to keep SIGCHLD caught instead. And the host's
+    /* Every child has an entry in our table of them, claimed before it exists
+     * (see "clone children"). A clone child that is to report its death with a
+     * signal of its own needs SIGCHLD caught to turn into it -- from now,
+     * since a SIGCHLD at its default is discarded as it is sent, and this
+     * child might die before we run again; the count keeps it caught until the
+     * entry does. And the host's
      * SIGCHLD for a clone child's death must be taken even while the guest
      * blocks SIGCHLD -- by the watcher, running before the child does
      * (signal.c, "the SIGCHLD watcher"). */
     int exitsig = (int)(flags & G_CSIGNAL);
     struct CloneKids *ck = clonekids_ensure(m);
     ck_birth(ck, exitsig, 1);
+    int ck_slot = clonekid_claim(m, exitsig);
     if (ck && exitsig != SIGCHLD) {
         sig_host_update(m, SIGCHLD);
         sig_chld_watch();
@@ -2150,7 +2687,7 @@ SYSDEF(clone) {
         if (r < 0) {
             if (box) munmap(box, VF_BOX_SIZE);
             proctab_release(rsv);
-            ck_birth(ck, exitsig, -1);
+            clonekid_forked(ck, ck_slot, exitsig, -1);
             if (ck && exitsig != SIGCHLD) sig_host_update(m, SIGCHLD);
             return (u64)(s64)r;
         }
@@ -2161,20 +2698,39 @@ SYSDEF(clone) {
     void *pt_slot = pt_ev ? ptrace_fork_reserve(pt_tracer, pt_tracer_tid,
                                                 pt_options, pt_seize) : NULL;
 
-    emu_fork_check("the guest fork/clone syscall");
-    pid_t pid = fork();
+    /* The rest of the thread group held where none of it is inside the libc
+     * (fork_quiesce, "a fork with its siblings held"), the emulator's own
+     * locks taken by the atfork triple, then the copy -- and the siblings
+     * let go the moment the parent has it. A fork that is not to be made
+     * (an execve dismantling the group, a fatal signal) goes the way of a
+     * failed one, with an EINTR the dispatcher restarts. */
+    pid_t pid = -1;
+    int e = -fork_quiesce(m);
+    if (e == 0) {
+        emu_fork_check("the guest fork/clone syscall");
+        u64 held = sig_hold_all();    /* until sig_fork_child, in the child */
+        if (ck) __atomic_add_fetch(&ck->nmade, 1, __ATOMIC_ACQ_REL);
+        pid = fork();
+        e = errno;
+        if (pid != 0) {
+            if (pid > 0) clonekid_forked(ck, ck_slot, exitsig, (s32)pid);
+            else if (ck) __atomic_sub_fetch(&ck->nmade, 1, __ATOMIC_ACQ_REL);
+            fork_unquiesce(m);
+            sig_release(held);
+            if (pid > 0 && exitsig == SIGCHLD) clonekid_chld_born(ck, ck_slot);
+        }
+    }
     if (pid < 0) {
-        int e = errno;
         ptrace_fork_publish(pt_slot, -1);
         if (box) munmap(box, VF_BOX_SIZE);
         proctab_release(rsv);
         if (pidfd_slot >= 0) fdheld_close(pidfd_slot);
-        ck_birth(ck, exitsig, -1);
+        clonekid_forked(ck, ck_slot, exitsig, -1);
         if (ck && exitsig != SIGCHLD) sig_host_update(m, SIGCHLD);
         return (u64)(s64)-e;
     }
     if (pid == 0) {
-        clonekids_child_start(m, exitsig);   /* before anything can end us */
+        clonekids_child_start(m, ck_slot);   /* before anything can end us */
         if (pidfd_slot >= 0) fdheld_close(pidfd_slot);   /* the parent's */
         proctab_slot_adopt(rsv);          /* the slot our parent reserved */
         /* seccomp survives fork, but the reservation was zeroed before it, so
@@ -2183,6 +2739,7 @@ SYSDEF(clone) {
         if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) seccomp_publish(m);
         g_fork_parent_tid = (s32)g_tls.tid;   /* the parent's forking thread */
         g_tls.tid = getpid();             /* new process: tid == pid */
+        fork_gate_child(m);               /* the parent's hold is not ours */
         /* Only our own thread came across, so anything else the host lists in
          * our thread group is not a guest thread. Re-sampled rather than
          * inherited because an interposer gives the child a thread of its own,
@@ -2244,7 +2801,8 @@ SYSDEF(clone) {
             if (flags & G_CLONE_VM) as_vfork_track_begin(&m->as);
         }
         ptimers_fork_clear();             /* POSIX timers are not inherited */
-        sig_fork_child();                 /* nor is the pending-signal set */
+        sig_fork_child();                 /* nor is the pending-signal set:
+                                           * signals reach this child from here */
         /* The forking thread is the child's main thread: its personality is
          * the child's base, and nothing of it is in the broker (seeded into
          * the slot by the parent, above). */
@@ -3122,6 +3680,275 @@ int guest_stop_pending(struct Machine *m) {
     return __atomic_load_n(&m->stop_gen, __ATOMIC_ACQUIRE) != g_tls.stop_gen;
 }
 
+/* ---- a fork with its siblings held ------------------------------------------
+ *
+ * fork(2) copies the calling thread alone, and with it whatever a sibling
+ * held at that instant. The emulator's own locks are settled by the atfork
+ * triple (main.c, "fork safety"), but a libc has locks of its own the triple
+ * cannot reach, and one of them is not fork-safe at all: Android 8's Bionic
+ * passes every contended pthread_mutex_lock through should_trace()
+ * (bionic_systrace.cpp), which takes a static lock, g_lock, to ask whether
+ * the contention is to be traced -- and nothing resets it at fork. The
+ * prepare handler takes every emulator lock while the siblings still run, so
+ * they contend exactly then, and a fork that lands while one of them is
+ * inside should_trace() hands the child a lock nobody will ever release: the
+ * child's first contended mutex waits forever. A Go build under --jit on a
+ * Galaxy S7 hung so, in a compile child stopped in translate() -> as_lock ->
+ * should_trace(), with no thread of its own holding g_lock.
+ *
+ * So a guest's fork holds the rest of its thread group first, each thread
+ * where it is inside nothing of the libc's and holds nothing of ours: the
+ * run loop's boundary, or one of the emulator's own waits, which parks in
+ * place (fork_gate_pass). The forking thread claims the gate (an odd
+ * m->fork_gate), kicks every other guest thread (FORKGATE_MAGIC on the
+ * reserved signal: out of guest code, and out of a blocking host syscall,
+ * which the dispatcher restarts unseen with what is left of its timeout, as
+ * it does every interruption of its own -- syscall.c) and waits until each
+ * is parked for this claim or gone from the host. Only then are the locks
+ * taken and the host fork made, and the parent lets the siblings go the
+ * moment it returns. A kernel's fork does not stop the other threads, but
+ * nothing a guest can see tells the two apart: a sibling held for the copy
+ * looks like one that was not scheduled during it -- and dup_mmap holds the
+ * mm's lock for writing, so a kernel's siblings mostly wait on their next
+ * page fault anyway.
+ *
+ * A process of one thread -- nearly every fork -- has nothing to hold and
+ * pays one uncontended lock. A thread on its way out (thr_reg_leave) is
+ * waited for until the host has no such task, since a libc's thread exit is
+ * libc code as much as anything else. A main thread parked after its own
+ * exit(2) (leader_park) sleeps with every signal blocked, and is woken
+ * rather than kicked. A sibling that cannot be brought to hold is waited for
+ * FG_GIVEUP_MS, and the fork then goes ahead without it, as every fork did
+ * before, saying so once.
+ *
+ * An execve's de_thread and a fork exclude each other: each claims its own
+ * word and then looks at the other's, with a full barrier in between, so at
+ * least one of the two sees the other. A fork that sees de_thread is not made
+ * -- its thread is one de_thread is about to kill -- and an execve that sees a
+ * fork parks for it before it calls anyone out (dethread_begin). Two forks
+ * take turns: the second parks for the first and claims the gate after it. */
+#define FG_KICK_MAX_MS  16      /* re-kick backoff: 1, 2, 4, ... ms, then this */
+#define FG_GIVEUP_MS    2000    /* then fork without the stragglers */
+
+/* Wait up to `ms` for this process's futex word `w` to move off `val`. As
+ * vf_wait, but private, which is how every word here is woken: a shared
+ * wait is never woken by a private wake. */
+static void fg_wait(u32 *w, u32 val, int ms) {
+#if defined(SYS_futex_time64) && __SIZEOF_LONG__ == 4
+    struct { s64 tv_sec, tv_nsec; } ts = { ms / 1000, (s64)(ms % 1000) * 1000000 };
+    if (syscall(SYS_futex_time64, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0) < 0 &&
+        errno == ENOSYS) {
+        struct { s32 tv_sec, tv_nsec; } t32 = { ms / 1000, (ms % 1000) * 1000000 };
+        syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &t32, NULL, 0);
+    }
+#else
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0);
+#endif
+}
+
+static u64 fg_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000ULL + (u64)ts.tv_nsec / 1000000ULL;
+}
+
+/* Interrupt one thread for the gate: dethread_kick's signal with the gate's
+ * own value, which arms no kick timer (signal.c). */
+static void fork_gate_kick(s32 tid) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = PTRACE_KICKSIG;
+    si.si_code = SI_QUEUE;
+    si.si_pid = getpid();
+    si.si_uid = (uid_t)getuid();
+    si.si_value.sival_int = FORKGATE_MAGIC;
+    syscall(SYS_rt_tgsigqueueinfo, (pid_t)getpid(), (pid_t)tid,
+            PTRACE_KICKSIG, &si);
+}
+
+/* This thread's registry entry says which hold it is parked for. */
+static void thr_reg_fheld(s32 tid, u32 g) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++)
+        if (thr_tab[i].tid == tid) { thr_tab[i].fheld = g; break; }
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+}
+
+/* How many of this process's guest threads, `self` aside, are not parked for
+ * hold `g` -- the registry's, plus the ones on their way out the host still
+ * has -- kicking each of the registry's when `kick` says to. A main thread
+ * parked after its own exit(2) is not kicked: it blocks every signal, and a
+ * queued kick would wait there for as long as it stays parked. */
+static int fork_unheld(s32 self, u32 g, int kick) {
+    s32 leader = __atomic_load_n(&g_machine.leader_parked, __ATOMIC_ACQUIRE)
+                     ? (s32)getpid() : 0;
+    int n = 0;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) {
+        if (thr_tab[i].tid == self || thr_tab[i].fheld == g) continue;
+        n++;
+        if (kick && thr_tab[i].tid != leader) fork_gate_kick(thr_tab[i].tid);
+    }
+    n += thr_gone_prune();
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return n;
+}
+
+/* Say, once, which threads a fork went ahead without. */
+static void fork_gate_notice(s32 self, u32 g) {
+    static int said;
+    if (!emu_notice_on() || __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+    char buf[256];
+    int n = snprintf(buf, sizeof buf, "arm64emu: fork: guest thread");
+    int named = 0;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n && n < (int)sizeof buf - 16; i++)
+        if (thr_tab[i].tid != self && thr_tab[i].fheld != g)
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%s %d",
+                          named++ ? "," : "", (int)thr_tab[i].tid);
+    for (int i = 0; i < thr_gone_n && n < (int)sizeof buf - 16; i++)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "%s %d (exiting)",
+                      named++ ? "," : "", (int)thr_gone[i]);
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    emu_noticef("%s did not stop within %d ms; forking without it\n", buf,
+                FG_GIVEUP_MS);
+}
+
+/* ARM64EMU_FORK_DELAY: how long a fork keeps its siblings held before it is
+ * made, for the suite to see that they are. */
+static int fork_delay_ms(void) {
+    static int ms = -1;
+    int v = __atomic_load_n(&ms, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *d = getenv("ARM64EMU_FORK_DELAY");
+        v = d ? atoi(d) : 0;
+        v = v < 0 ? 0 : v > 10000 ? 10000 : v;
+        __atomic_store_n(&ms, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+static void fork_gate_open(struct Machine *m) {
+    g_tls.fork_owned = 0;
+    __atomic_add_fetch(&m->fork_gate, 1, __ATOMIC_ACQ_REL);   /* odd -> even */
+    syscall(SYS_futex, &m->fork_gate, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+int fork_gate_due(struct Machine *m) {
+    return (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) & 1) &&
+           !g_tls.fork_owned && !g_tls.fork_left;
+}
+
+void fork_gate_pass(struct Machine *m) {
+    u32 g = __atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE);
+    if (LIKELY(!(g & 1)) || g_tls.fork_owned || g_tls.fork_left) return;
+    if (UNLIKELY(g_emu_lk_held || g_emu_as_depth || g_fdwin_depth)) {
+        /* Every caller is where nothing is held: one that is not would hold
+         * the fork's prepare handler up for good. Left unparked, it is the
+         * straggler the fork goes on without. */
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            emu_noticef("arm64emu: internal error: thread %d, held for a "
+                        "sibling's fork, holds an emulator lock or fd window; "
+                        "not holding it\n", (int)g_tls.tid);
+        return;
+    }
+    thr_reg_fheld(g_tls.tid, g);
+    __atomic_add_fetch(&m->fork_arrive, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &m->fork_arrive, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    /* Untimed: the release wakes every sleeper here, and a signal caught
+     * meanwhile only ends one sleep -- it is delivered once this is over. */
+    while (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) == g)
+        syscall(SYS_futex, &m->fork_gate, FUTEX_WAIT_PRIVATE, (int)g, NULL, NULL, 0);
+    thr_reg_fheld(g_tls.tid, 0);
+}
+
+int fork_quiesce(struct Machine *m) {
+    if (g_tls.fork_owned) { g_tls.fork_owned++; return 0; }   /* held already */
+    s32 self = g_tls.tid;
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    int alone = (thr_n == 0 || (thr_n == 1 && thr_tab[0].tid == self)) &&
+                thr_gone_prune() == 0;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    if (alone) return 0;
+
+    u32 g;
+    for (;;) {
+        if (dethread_callout(m)) goto dethread;
+        u32 v = __atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE);
+        if (!(v & 1) &&
+            __atomic_compare_exchange_n(&m->fork_gate, &v, v + 1, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            g = v + 1;
+            break;
+        }
+        fork_gate_pass(m);   /* a sibling's fork first: held for it */
+        /* ...or, by one that does not park (on its way out, or with a lock
+         * of ours, which the notice has named), waited out rather than spun. */
+        if (__atomic_load_n(&m->fork_gate, __ATOMIC_ACQUIRE) == v && (v & 1))
+            fg_wait(&m->fork_gate, v, 1);
+    }
+    g_tls.fork_owned = 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against dethread_begin's */
+    if (dethread_callout(m)) { fork_gate_open(m); goto dethread; }
+
+    u64 t0 = fg_now_ms(), next = 0, iv = 1;
+    for (;;) {
+        u32 seen = __atomic_load_n(&m->fork_arrive, __ATOMIC_ACQUIRE);
+        u64 now = fg_now_ms() - t0;
+        int kick = now >= next;
+        if (kick) {
+            next = now + iv;
+            if (iv < FG_KICK_MAX_MS) iv <<= 1;
+            /* ...and a parked main thread, on the word it sleeps on. */
+            syscall(SYS_futex, &m->stop_gen, FUTEX_WAKE_PRIVATE, INT_MAX,
+                    NULL, NULL, 0);
+        }
+        if (!fork_unheld(self, g, kick)) break;
+        /* A fatal signal takes the fork with it, as the kernel's
+         * ERESTARTNOINTR does: the delivery comes first, and the call is
+         * restarted only if the process is still there after it. */
+        if (g_sig_npend && sig_pending_fatal(m)) {
+            fork_gate_open(m);
+            g_sig_selfintr = 1;
+            return -EINTR;
+        }
+        if (now >= FG_GIVEUP_MS) { fork_gate_notice(self, g); break; }
+        fg_wait(&m->fork_arrive, seen, 1);
+    }
+    int d = fork_delay_ms();
+    if (d) {
+        struct timespec ts = { d / 1000, (long)(d % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) ;
+    }
+    return 0;
+
+dethread:
+    /* Another thread's execve is dismantling the group and this thread is
+     * one it kills: not the fork, then, but the safepoint, as soon as the
+     * call-out that sends it there is published. The EINTR is restarted if
+     * the thread somehow outlives it. */
+    while (dethread_callout(m) && !guest_stop_pending(m))
+        fg_wait(&m->stop_gen, g_tls.stop_gen, 1);
+    g_sig_selfintr = 1;
+    return -EINTR;
+}
+
+void fork_unquiesce(struct Machine *m) {
+    if (!g_tls.fork_owned || --g_tls.fork_owned) return;
+    fork_gate_open(m);
+}
+
+/* A fork child is a process of one thread, which holds no gate and is held
+ * by none. */
+void fork_gate_child(struct Machine *m) {
+    m->fork_gate = 0;
+    m->fork_arrive = 0;
+    g_tls.fork_owned = 0;
+    g_tls.fork_left = 0;
+}
+
 
 /* Bring the thread group down to this thread plus the main thread, so the
  * address space can be replaced under nobody. Returns 0 with *carrier_is_me
@@ -3163,6 +3990,13 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
         return -EINTR;   /* another thread is already exec'ing: we are one of
                           * the threads it is about to kill, and find that out
                           * at the safepoint the moment this syscall returns */
+    /* A sibling's fork that claimed its gate before it could see this claim
+     * goes on with the fork, and is holding the group -- this thread among it
+     * -- for the copy (fork_quiesce): held here, before anyone is called out,
+     * and on with the execve once the copy is made. A fork that sees this
+     * claim is not made. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    fork_gate_pass(m);
 
     __atomic_store_n(&m->dethread_carrier, leader, __ATOMIC_RELAXED);
     __atomic_store_n(&m->dethread_carrier_here, 0, __ATOMIC_RELAXED);
@@ -3223,17 +4057,8 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
     }
 }
 
-/* The kernel's execute-permission rule against one identity -- the general
- * rule (sys.h, mode_access_ok) asked for X_OK. Both callers below need it: the
- * fake identity judges the remapped ownership the guest sees, the real one
- * judges the host's, and neither can reach for access(2). */
-static int mode_exec_ok(u32 euid, u32 egid, const u32 *groups, int ngroups,
-                        u32 fowner, u32 fgroup, mode_t mode) {
-    return mode_access_ok(euid, egid, groups, ngroups, fowner, fgroup,
-                          (u32)mode, X_OK);
-}
-
-/* This process's own supplementary groups, for the rule above. Cold (an exec),
+/* This process's own supplementary groups, for the kernel's rule (sys.h,
+ * mode_access_ok) where the host cannot be asked it. Cold (an exec),
  * and asked for the real count first so a process in more groups than a fixed
  * buffer holds is judged on all of them rather than on none. */
 static int self_groups(u32 *out, int max) {
@@ -3266,9 +4091,8 @@ static int self_groups(u32 *out, int max) {
  * The identity doing the asking is the guest's. Without --fake-id that is this
  * process, and the host's own access(2) answers it exactly -- supplementary
  * groups, ACLs, mount flags and all -- asked of the descriptor (access_fd).
- * With one, the guest's credentials are the fake ones and the file's ownership
- * is the remapped ownership it sees everywhere else, so the kernel's rule is
- * applied against those.
+ * With one, the guest's credentials are the fake ones and the kernel's rule is
+ * applied to them, as access(2) applies it (sys.h, fake_access_ok).
  *
  * Being allowed to execute is not the same as being readable, and the emulator
  * needs the second too -- but that is not this function's business: the open
@@ -3302,14 +4126,13 @@ static int exec_perm_check(struct Machine *m, const PathPin *p, int fd,
          * identity, which is the guest's identity here. */
         u32 gs[64];
         int ng = self_groups(gs, (int)(sizeof gs / sizeof gs[0]));
-        return mode_exec_ok((u32)geteuid(), (u32)getegid(), gs, ng,
-                            (u32)st.st_uid, (u32)st.st_gid, st.st_mode);
+        return mode_access_ok((u32)geteuid(), (u32)getegid(), gs, ng,
+                              (u32)st.st_uid, (u32)st.st_gid,
+                              (u32)st.st_mode, X_OK);
     }
     Cred cr;
     cred_get(m, &cr);
-    return mode_exec_ok(cr.euid, cr.egid, cr.groups, cr.ngroups,
-                        vis_uid(m, (u32)st.st_uid, (u32)st.st_mode),
-                        vis_gid(m, (u32)st.st_gid, (u32)st.st_mode), st.st_mode);
+    return fake_access_ok(m, cr.euid, cr.egid, cr.groups, cr.ngroups, &st, X_OK);
 }
 
 /* load_script's two scanners, both over the CLOSED range [first, last]: the
@@ -3989,7 +4812,7 @@ SYSDEF(wait4) {
         }
         /* A clone child is found only where the kernel's rule would find it,
          * and the host is never asked with __WCLONE (clonekid_wait_ok). */
-        u32 hopts = (u32)options;
+        u32 hopts = host_wait_opts((u32)options);
         int ck_any = 0;   /* a wait for any child the host cannot answer */
         if (wpid > 0) {
             if (!clonekid_wait_ok(c->m, (s32)wpid, (u32)options, &hopts))
@@ -4018,6 +4841,9 @@ SYSDEF(wait4) {
                      * waiting and get there, or the thread that is dismantling
                      * this group waits on us until it gives up. */
                     if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;
+                    /* A sibling's fork holding the group: held here, and
+                     * on waiting after it (fork_gate_pass). */
+                    fork_gate_pass(c->m);
                     continue;   /* wake kick / undeliverable: re-evaluate mode */
                 }
                 return host_err();
@@ -4127,6 +4953,7 @@ SYSDEF(wait4) {
         if (g_sig_npend && sig_pending_deliverable(c->m))
             return (u64)(s64)-EINTR;         /* guest signal: let it deliver */
         if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+        fork_gate_pass(c->m);                /* a sibling's fork: held here */
     }
 }
 
@@ -4185,6 +5012,30 @@ SYSDEF(waitid) {
     PtWaitSel sel = { PT_SEL_ANY, 0, 0 };
     int nonblock = 0;
     s32 who = 0;
+    /* A host whose waitid has no P_PIDFD (host_waitid_pidfd): the wait is the
+     * one for the process the descriptor names, as kernel_waitid_prepare
+     * makes it -- EBADF for a descriptor that is no pidfd, ECHILD for a
+     * process reaped already (fdinfo's -1), and WNOHANG for an O_NONBLOCK
+     * one, which says EAGAIN where it finds nothing (pidfd_nb). The host is
+     * asked by the pid, which the descriptor holds from reuse only while it
+     * is not reaped -- and the only reaper is this wait's caller. */
+    int pidfd_nb = 0;
+    if (idtype == P_PIDFD) {
+        /* The O_NONBLOCK rule is made here on every host: one from 5.4 to
+         * 5.9 has P_PIDFD and not the rule, and a descriptor whose flag
+         * pidfd_open set by fcntl (a host without PIDFD_NONBLOCK) has it. */
+        int fl = fcntl((int)id, F_GETFL);
+        pidfd_nb = fl >= 0 && (fl & O_NONBLOCK) && !((u32)options & G_WNOHANG);
+        if (!host_waitid_pidfd()) {
+            s32 p = 0;
+            int e = pidfd_target((int)id, &p, 0);
+            if (e < 0) return (u64)(s64)e;
+            if (p <= 0) return (u64)(s64)-ECHILD;
+            nonblock = fl >= 0 && (fl & O_NONBLOCK);
+            idtype = P_PID;
+            id = (id_t)p;
+        }
+    }
     if (idtype == P_PID) {
         who = (s32)id;
         sel.type = PT_SEL_PID;
@@ -4202,7 +5053,8 @@ SYSDEF(waitid) {
     if ((u32)options & G_WNOTHREAD) sel.thread = (s32)g_tls.tid;   /* see wait4 */
     /* A clone child is found only where the kernel's rule would find it, and
      * the host is never asked with __WCLONE (clonekid_wait_ok). */
-    u32 hopts = (u32)options;
+    u32 hopts = host_wait_opts((u32)options);
+    if (pidfd_nb) hopts |= WNOHANG;
     int ck_any = 0;   /* a wait for any child the host cannot answer */
     {
         if (who > 0) {
@@ -4251,11 +5103,12 @@ SYSDEF(waitid) {
              * the wait4-less way to get a child's accounting. Kernel layout, so
              * see KRusage. */
             int held = ptrace_any_trace();   /* see wait4 */
+            u32 wopts = (u32)options | (pidfd_nb ? G_WNOHANG : 0);
             int r = held ? held_waitid(c->m, (int)idtype,
                                        idtype == P_PGID ? sel.id : (s32)id, &si,
-                                       (u32)options, hopts, &ru, ck_any)
+                                       wopts, hopts, &ru, ck_any)
                   : ck_any ? ck_waitid_any(c->m, (int)idtype, sel.id, &si,
-                                           (u32)options, &ru, 0)
+                                           wopts, &ru, 0)
                            : (int)syscall(SYS_waitid, (int)idtype, (int)id, &si,
                                           (int)hopts, &ru);   /* always taken:
                                                                * children_reaped */
@@ -4266,6 +5119,7 @@ SYSDEF(waitid) {
                         return (u64)(s64)-EINTR;   /* guest signal: deliver */
                     if (guest_stop_pending(c->m))
                         return (u64)(s64)-EINTR;   /* safepoint: see wait4 */
+                    fork_gate_pass(c->m);          /* ...and a fork: see wait4 */
                     continue;   /* wake kick / undeliverable: re-evaluate mode */
                 }
                 return host_err();
@@ -4296,6 +5150,8 @@ SYSDEF(waitid) {
                 rusage_out_k(&g, &ru);
                 if (copy_to_guest(c, a4, &g, sizeof g) < 0) return (u64)(s64)-EFAULT;
             }
+            if (pidfd_nb && si.si_pid == 0)
+                return (u64)(s64)-EAGAIN;   /* O_NONBLOCK pidfd, nothing ready */
             int e = waitid_out(c, infop, &si);
             return e ? (u64)(s64)e : 0;
         }
@@ -4388,6 +5244,7 @@ SYSDEF(waitid) {
         if (g_sig_npend && sig_pending_deliverable(c->m))
             return (u64)(s64)-EINTR;
         if (guest_stop_pending(c->m)) return (u64)(s64)-EINTR;   /* safepoint */
+        fork_gate_pass(c->m);                /* a sibling's fork: held here */
     }
 }
 
@@ -4474,7 +5331,11 @@ SYSDEF(prctl) {
             char name[16] = {0};
             if (copy_from_guest(c, name, a1, 16) < 0) return (u64)(s64)-EFAULT;
             name[15] = 0;
-            return prctl(PR_SET_NAME, name) < 0 ? host_err() : 0;
+            if (prctl(PR_SET_NAME, name) < 0) return host_err();
+            /* The main thread's is the process's, which a zombie the host
+             * hides is still named by (proctab_zombie_get). */
+            if (g_tls.tid == (s32)getpid()) proctab_comm_publish();
+            return 0;
         }
         /* The dumpable flag is recorded, not applied: clearing it on the host
          * turns the host's /proc/self entries root-owned, and the emulator reads its
@@ -4721,140 +5582,178 @@ SYSDEF(setgroups) {
 
 SYSDEF(umask) { (void)c;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; return (u64)umask((mode_t)a0); }
 
-/* The setters: decide against a copy, write the copy back, all under the
- * lock. `r` is what the guest is told. The real uid is published as well:
- * it is what the signals this process sends name (proctab_ident). */
-#define CRED_UPDATE(m, body) \
-    do { \
-        task_lock(); \
-        Cred nc = (m)->cred; \
-        s64 r = 0; \
-        { body } \
-        if (r == 0) { (m)->cred = nc; proctab_ruid_set(nc.ruid); } \
-        task_unlock(); \
-        return (u64)r; \
-    } while (0)
+/* The setters. A setter works on the four uids or the four gids, and the rules
+ * (kernel/sys.c) are the same for both; `priv` is the privilege it asks for. */
+typedef struct { u32 r, e, s, fs; } Ids;
+enum { ID_SET, ID_SETRE, ID_SETRES };    /* setuid, setreuid, setresuid; ...gid */
 
-SYSDEF(setuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setuid((uid_t)a0) < 0 ? host_err() : 0;
-    u32 u = (u32)a0;
-    CRED_UPDATE(m, {
-        if (cred_priv(&nc)) nc.ruid = nc.euid = nc.suid = nc.fsuid = u;
-        else if (u == nc.ruid || u == nc.suid) nc.euid = nc.fsuid = u;
-        else r = -EPERM;
-    });
-}
-SYSDEF(setgid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setgid((gid_t)a0) < 0 ? host_err() : 0;
-    u32 g = (u32)a0;
-    CRED_UPDATE(m, {
-        if (cred_priv(&nc)) nc.rgid = nc.egid = nc.sgid = nc.fsgid = g;
-        else if (g == nc.rgid || g == nc.sgid) nc.egid = nc.fsgid = g;
-        else r = -EPERM;
-    });
+static Ids cred_ids(const Cred *cr, int gid) {
+    return gid ? (Ids){cr->rgid, cr->egid, cr->sgid, cr->fsgid}
+               : (Ids){cr->ruid, cr->euid, cr->suid, cr->fsuid};
 }
 
-SYSDEF(setreuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setreuid((uid_t)a0, (uid_t)a1) < 0 ? host_err() : 0;
-    u32 ru = (u32)a0, eu = (u32)a1;
-    CRED_UPDATE(m, {
-        const Cred old = nc;   /* the checks judge the set being replaced */
-        if (ru != ID_KEEP) {
-            if (!cred_priv(&old) && ru != old.ruid && ru != old.euid) r = -EPERM;
-            nc.ruid = ru;
-        }
-        if (eu != ID_KEEP) {
-            if (!cred_priv(&old) && eu != old.ruid && eu != old.euid && eu != old.suid) r = -EPERM;
-            nc.euid = eu;
-        }
-        if ((ru != ID_KEEP) || (eu != ID_KEEP && eu != old.ruid)) nc.suid = nc.euid;
-        nc.fsuid = nc.euid;
-    });
-}
-SYSDEF(setregid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setregid((gid_t)a0, (gid_t)a1) < 0 ? host_err() : 0;
-    u32 rg = (u32)a0, eg = (u32)a1;
-    CRED_UPDATE(m, {
-        const Cred old = nc;
-        if (rg != ID_KEEP) {
-            if (!cred_priv(&old) && rg != old.rgid && rg != old.egid) r = -EPERM;
-            nc.rgid = rg;
-        }
-        if (eg != ID_KEEP) {
-            if (!cred_priv(&old) && eg != old.rgid && eg != old.egid && eg != old.sgid) r = -EPERM;
-            nc.egid = eg;
-        }
-        if ((rg != ID_KEEP) || (eg != ID_KEEP && eg != old.rgid)) nc.sgid = nc.egid;
-        nc.fsgid = nc.egid;
-    });
+static int ids_have(const Ids *i, u32 v) { return v == i->r || v == i->e || v == i->s; }
+
+/* What call `fn` makes of *i: 0, or the error with *i of no use. */
+static s64 ids_rule(Ids *i, int fn, int priv, u32 r, u32 e, u32 s) {
+    const Ids old = *i;      /* the checks judge the set being replaced */
+    switch (fn) {
+    case ID_SET:
+        /* -1 is no id here, not "leave unchanged": refused before privilege. */
+        if (r == ID_KEEP) return -EINVAL;
+        if (priv) i->r = i->s = r;
+        else if (r != old.r && r != old.s) return -EPERM;
+        i->e = r;
+        break;
+    case ID_SETRE:
+        if (!priv && ((r != ID_KEEP && r != old.r && r != old.e) ||
+                      (e != ID_KEEP && !ids_have(&old, e))))
+            return -EPERM;
+        if (r != ID_KEEP) i->r = r;
+        if (e != ID_KEEP) i->e = e;
+        if (r != ID_KEEP || (e != ID_KEEP && e != old.r)) i->s = i->e;
+        break;
+    default:
+        /* Nothing to change returns there and then, the fs id left apart from
+         * the effective one if it was. */
+        if ((r == ID_KEEP || r == old.r) && (s == ID_KEEP || s == old.s) &&
+            (e == ID_KEEP || (e == old.e && e == old.fs)))
+            return 0;
+        if (!priv && ((r != ID_KEEP && !ids_have(&old, r)) ||
+                      (e != ID_KEEP && !ids_have(&old, e)) ||
+                      (s != ID_KEEP && !ids_have(&old, s))))
+            return -EPERM;
+        if (r != ID_KEEP) i->r = r;
+        if (e != ID_KEEP) i->e = e;
+        if (s != ID_KEEP) i->s = s;
+        break;
+    }
+    i->fs = i->e;
+    return 0;
 }
 
-SYSDEF(setresuid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setresuid((uid_t)a0, (uid_t)a1, (uid_t)a2) < 0 ? host_err() : 0;
-    u32 ru = (u32)a0, eu = (u32)a1, su = (u32)a2;
-    CRED_UPDATE(m, {
-        if (!cred_priv(&nc) &&
-            ((ru != ID_KEEP && !in_uset(&nc, ru)) ||
-             (eu != ID_KEEP && !in_uset(&nc, eu)) ||
-             (su != ID_KEEP && !in_uset(&nc, su))))
-            r = -EPERM;
-        if (ru != ID_KEEP) nc.ruid = ru;
-        if (eu != ID_KEEP) nc.euid = eu;
-        if (su != ID_KEEP) nc.suid = su;
-        nc.fsuid = nc.euid;
-    });
-}
-SYSDEF(setresgid) {
-    struct Machine *m = c->m;
-    if (!m->fake_id) return setresgid((gid_t)a0, (gid_t)a1, (gid_t)a2) < 0 ? host_err() : 0;
-    u32 rg = (u32)a0, eg = (u32)a1, sg = (u32)a2;
-    CRED_UPDATE(m, {
-        if (!cred_priv(&nc) &&
-            ((rg != ID_KEEP && !in_gset(&nc, rg)) ||
-             (eg != ID_KEEP && !in_gset(&nc, eg)) ||
-             (sg != ID_KEEP && !in_gset(&nc, sg))))
-            r = -EPERM;
-        if (rg != ID_KEEP) nc.rgid = rg;
-        if (eg != ID_KEEP) nc.egid = eg;
-        if (sg != ID_KEEP) nc.sgid = sg;
-        nc.fsgid = nc.egid;
-    });
+/* Without --fake-id the ids are the host's and the host is asked -- but a
+ * sandbox may refuse the question: Android's app filter traps every one of
+ * these calls but setresuid (bionic's SECCOMP_BLOCKLIST_APP.TXT), and the
+ * SIGSYS net makes that ENOSYS, which no kernel says of them. So a program
+ * dropping a set-id bit it was not started with, setgid(getgid()) and
+ * setuid(getuid()) (busybox does, for every applet), failed where a kernel
+ * answers 0. A refused call is answered the way the kernel would answer this
+ * process: by the rules, over its real ids and its capability. An error is the
+ * kernel's, a call that changes nothing succeeds, and a change the rules allow
+ * is EPERM, the one call that could make it being the one refused. */
+static long host_setfsid(int gid, u32 v) {
+#ifdef SYS_setfsuid32   /* the older numbers of a 32-bit host carry 16 bits */
+    return syscall(gid ? SYS_setfsgid32 : SYS_setfsuid32, v);
+#else
+    return syscall(gid ? SYS_setfsgid : SYS_setfsuid, v);
+#endif
 }
 
-/* setfsuid/setfsgid: return the previous fs id; never fail. */
-SYSDEF(setfsuid) {
-    struct Machine *m = c->m;
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (!m->fake_id) return (u64)(uid_t)syscall(SYS_setfsuid, (uid_t)a0);
-    u32 u = (u32)a0;
+static Ids host_ids(int gid) {
+    uid_t r = 0, e = 0, s = 0;
+    gid_t rg = 0, eg = 0, sg = 0;
+    Ids i;
+    if (gid) { getresgid(&rg, &eg, &sg); i = (Ids){rg, eg, sg, eg}; }
+    else     { getresuid(&r, &e, &s);    i = (Ids){r, e, s, e}; }
+    /* -1 changes nothing and reads the fs id. Where that is refused too it is
+     * the effective one: an exec makes them equal, every other setter moves
+     * the one with the other, and the filter was there at our exec. */
+    long fs = host_setfsid(gid, ID_KEEP);
+    if (fs != -1) i.fs = (u32)fs;
+    return i;
+}
+
+static int host_cap_setid(int gid) {
+    struct { u32 version; int pid; } h = {0x20080522u, 0};   /* version 3 */
+    struct { u32 effective, permitted, inheritable; } d[2];
+    if (syscall(SYS_capget, &h, d) != 0) return 0;
+    return (d[0].effective >> (gid ? 6 : 7)) & 1;   /* CAP_SETGID, CAP_SETUID */
+}
+
+/* The call itself, which is this thread's alone. */
+static long host_setid_self(int gid, int fn, u32 r, u32 e, u32 s) {
+#ifdef SYS_setuid32     /* as host_setfsid */
+#define SETID_NR(call) (gid ? SYS_##call##gid32 : SYS_##call##uid32)
+#else
+#define SETID_NR(call) (gid ? SYS_##call##gid : SYS_##call##uid)
+#endif
+    switch (fn) {
+    case ID_SET:   return syscall(SETID_NR(set), r);
+    case ID_SETRE: return syscall(SETID_NR(setre), r, e);
+    default:       return syscall(SETID_NR(setres), r, e, s);
+    }
+#undef SETID_NR
+}
+
+static u64 host_setid(int gid, int fn, u32 r, u32 e, u32 s) {
+    /* This thread asks, by itself, and what the host refuses or fails is
+     * settled with that. The libc's functions have every thread of the process
+     * make the call (glibc's setxid broadcast, musl's __synccall), in a signal
+     * handler that runs even where a thread holds everything else blocked
+     * (sig_helper_mask), SIGSYS too. A call the filter refuses would raise that,
+     * and a SIGSYS that has to be delivered while blocked kills the process. */
+    if (host_setid_self(gid, fn, r, e, s) == 0) {
+        /* What was granted the other threads are to have as well, as the ids it
+         * came to and not as the call: made again it can do more. A setuid(0)
+         * that gives a program back its effective id gives it the privilege
+         * too, and the next one sets all three. */
+        uid_t ur, ue, us;
+        gid_t gr, ge, gs;
+        int rc = gid ? getresgid(&gr, &ge, &gs) || setresgid(gr, ge, gs)
+                     : getresuid(&ur, &ue, &us) || setresuid(ur, ue, us);
+        return rc == 0 ? 0 : host_err();
+    }
+    if (errno != ENOSYS) return host_err();
+    const Ids was = host_ids(gid);
+    Ids now = was;
+    s64 err = ids_rule(&now, fn, host_cap_setid(gid), r, e, s);
+    if (err == 0 && memcmp(&was, &now, sizeof now)) err = -EPERM;
+    return (u64)err;
+}
+
+/* Under --fake-id: decide against a copy, write the copy back, all under the
+ * lock. The real uid is published as well: it is what the signals this process
+ * sends name (proctab_ident). */
+static u64 cred_setid(struct Machine *m, int gid, int fn, u32 r, u32 e, u32 s) {
+    if (!m->fake_id) return host_setid(gid, fn, r, e, s);
     task_lock();
-    u32 old = m->cred.fsuid;
-    if (u != ID_KEEP && (cred_priv(&m->cred) || u == m->cred.ruid ||
-                         u == m->cred.euid || u == m->cred.suid ||
-                         u == m->cred.fsuid))
-        m->cred.fsuid = u;
+    Cred *cr = &m->cred;
+    Ids i = cred_ids(cr, gid);
+    s64 err = ids_rule(&i, fn, cred_priv(cr), r, e, s);
+    if (err == 0) {
+        if (gid) { cr->rgid = i.r; cr->egid = i.e; cr->sgid = i.s; cr->fsgid = i.fs; }
+        else     { cr->ruid = i.r; cr->euid = i.e; cr->suid = i.s; cr->fsuid = i.fs; }
+        proctab_ruid_set(cr->ruid);
+    }
     task_unlock();
-    return old;
+    return (u64)err;
 }
-SYSDEF(setfsgid) {
-    struct Machine *m = c->m;
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (!m->fake_id) return (u64)(gid_t)syscall(SYS_setfsgid, (gid_t)a0);
-    u32 g = (u32)a0;
+
+SYSDEF(setuid)    { return cred_setid(c->m, 0, ID_SET, (u32)a0, 0, 0); }
+SYSDEF(setgid)    { return cred_setid(c->m, 1, ID_SET, (u32)a0, 0, 0); }
+SYSDEF(setreuid)  { return cred_setid(c->m, 0, ID_SETRE, (u32)a0, (u32)a1, 0); }
+SYSDEF(setregid)  { return cred_setid(c->m, 1, ID_SETRE, (u32)a0, (u32)a1, 0); }
+SYSDEF(setresuid) { return cred_setid(c->m, 0, ID_SETRES, (u32)a0, (u32)a1, (u32)a2); }
+SYSDEF(setresgid) { return cred_setid(c->m, 1, ID_SETRES, (u32)a0, (u32)a1, (u32)a2); }
+
+/* setfsuid/setfsgid: return the previous fs id; never fail. One the host
+ * refuses answers the current id, which is how the call reports a change not
+ * made. */
+static u64 cred_setfsid(struct Machine *m, int gid, u32 v) {
+    if (!m->fake_id) {
+        long r = host_setfsid(gid, v);
+        return r == -1 && errno == ENOSYS ? host_ids(gid).fs : (u64)(u32)r;
+    }
     task_lock();
-    u32 old = m->cred.fsgid;
-    if (g != ID_KEEP && (cred_priv(&m->cred) || g == m->cred.rgid ||
-                         g == m->cred.egid || g == m->cred.sgid ||
-                         g == m->cred.fsgid))
-        m->cred.fsgid = g;
+    const Ids i = cred_ids(&m->cred, gid);
+    if (v != ID_KEEP && (cred_priv(&m->cred) || ids_have(&i, v)))
+        *(gid ? &m->cred.fsgid : &m->cred.fsuid) = v;
     task_unlock();
-    return old;
+    return i.fs;
 }
+SYSDEF(setfsuid) { return cred_setfsid(c->m, 0, (u32)a0); }
+SYSDEF(setfsgid) { return cred_setfsid(c->m, 1, (u32)a0); }
 
 SYSDEF(getresuid) {
     uid_t r, e, s;

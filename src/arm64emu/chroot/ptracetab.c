@@ -168,6 +168,8 @@ typedef struct {
                           * for this before it kicks the tracee) */
     u32 released;        /* the death held back from it has been released to
                           * it, once (pt_release_held) */
+    s32 collected;       /* the tracee, once a wait of its tracer's has its
+                          * death: no other wait's (pt_claim_death) */
     s32 pgid;            /* the tracee's process group as of its last stop or
                           * death (claimed with the one it had): what a wait
                           * for a group asks once the task itself is gone */
@@ -205,6 +207,12 @@ static __thread int pt_in_jobctl, pt_orphaned;
 /* pt_stop's answer for a listening trap a trap_notify or an interrupt ended:
  * trap again (pt_jobctl_trap). Never a signal number. */
 #define PT_RETRAP (-1)
+
+/* The hold on a thread this one has just created, while its
+ * PTRACE_EVENT_CLONE stop has yet to be published (ptrace_report_clone). */
+static __thread s32 *pt_newborn;
+
+static void pt_newborn_release(void);
 
 /* A group stop this thread has not taken part in yet (signal.c, "group
  * stop"). */
@@ -391,7 +399,7 @@ static void pt_link_fill(PtLink *e, s32 tgid) {
     e->attach_pending = e->interrupt_pending = 0;
     e->attach_stopped = 0;
     e->death_told = 0;
-    e->rparent = 0; e->rparent_ack = 0; e->released = 0;
+    e->rparent = 0; e->rparent_ack = 0; e->released = 0; e->collected = 0;
     e->trap_notify = 0; e->seize = 0; e->listening = 0;
     memset(&e->ru, 0, sizeof e->ru);   /* never inherit a recycled slot's */
     e->cmd_seq = e->done_seq = 0; e->cmd = PT_CMD_NONE;
@@ -679,6 +687,7 @@ static int pt_service_loop(CPU *c, PtLink *e, u32 seen, u8 *si) {
     g_tls.uaccess = 0;
     int r = pt_service_loop_run(c, e, seen, si);
     g_tls.uaccess = ua;
+    sig_chld_settle();   /* a child's notice the tracer made ours meanwhile */
     return r;
 }
 
@@ -687,6 +696,12 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
     for (;;) {
         while (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) == seen) {
             fx_wait(&e->cmd_seq, seen, 500);
+            pidfd_relay_serve();   /* a pidfd_getfd asked of us, stopped */
+            /* A sibling's fork holding the group (sys_proc.c,
+             * fork_quiesce): held here, in the stop, with a command the
+             * tracer posts meanwhile served after the copy -- it touches
+             * guest memory, under the locks the fork's prepare takes. */
+            fork_gate_pass(c->m);
             if (__atomic_load_n(&e->cmd_seq, __ATOMIC_ACQUIRE) != seen) break;
             /* Listening (PTRACE_LISTEN): no stop to its tracer any more, and
              * one a trap_notify or an interrupt ends -- the tracee traps
@@ -920,6 +935,9 @@ static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
         pt_notify_stop(tracer, CLD_STOPPED, code);
     } else
         pt_notify_stop(tracer, CLD_TRAPPED, stop_sig);
+    /* The tracer has this thread's clone event to collect: the thread it is
+     * about may come to its own first stop now. */
+    if (event == G_PTRACE_EVENT_CLONE) pt_newborn_release();
     /* A stop outside a call, on the way back from one a signal interrupted,
      * shows the restart do_signal set up before get_signal: pc at the SVC,
      * orig_x0 (syscall_restart_view). */
@@ -1272,6 +1290,7 @@ void ptrace_jobctl_service(CPU *c) {
 
 void ptrace_service_kick(CPU *c) {
     g_ptrace_kick = 0;
+    pidfd_relay_serve();   /* a pidfd_getfd asked of us (sys_proc.c) */
     ptrace_jobctl_service(c);
 }
 
@@ -1589,12 +1608,50 @@ void ptrace_thread_child_claim(s32 tracer, s32 tracer_tid, u32 options, u32 seiz
     pt_traced_inc(&g_machine);   /* catch default-fatal signals to report them */
 }
 
+/* The order of the two stops a followed creation makes. A kernel's creator
+ * does not sleep in its clone: it goes straight from waking the new thread to
+ * its PTRACE_EVENT_CLONE stop, and is there long before a tracer could have
+ * collected the new thread's first stop and resumed it. Ours sleeps, in the
+ * startup handshake, until the new thread wakes it -- which then came to its
+ * own stop first, as often as not. A tracer that resumed it there had it
+ * running with the creator's event still to come, and an execve (or an
+ * exit_group) it made at once took the creator out of that stop, or of the
+ * way to it, uncollected: the creation was never reported. (An event stop the
+ * tracer has yet to collect is lost to a SIGKILL on a kernel too; what a
+ * kernel does not do is put it last.)
+ *
+ * So the new thread is held from its stop until the creator's is published.
+ * `hold` is a word of the new thread's GThread, 1 from before the thread
+ * exists when its creation is followed, and the thread does not leave
+ * ptrace_thread_child_stop -- nor free the block -- before it reads 0. The
+ * creator clears it on every path: as its stop is published (pt_stop), or
+ * below when it makes none, its tracer gone meanwhile. Nothing it does
+ * between the handshake and there waits for the new thread. */
+static void pt_newborn_release(void) {
+    s32 *hold = pt_newborn;
+    if (!hold) return;
+    pt_newborn = NULL;
+    __atomic_store_n(hold, 0, __ATOMIC_RELEASE);
+    fx_wake((volatile u32 *)hold);   /* by address only: it may be freed now */
+}
+
+void ptrace_report_clone(CPU *c, s32 tid, s32 *hold) {
+    pt_newborn = hold;
+    ptrace_report_event(c, G_PTRACE_EVENT_CLONE, (u64)(u32)tid);
+    pt_newborn_release();
+}
+
 /* Stop half, called *after* the handshake wake (so clone() in the creator is
  * not blocked on the tracer resuming us): park in the initial attach stop
- * before any guest code runs, exactly like an auto-attached fork child. No
- * skip_syscall_stop here: a thread starts at the run-loop top, never inside
- * the clone syscall it was born from. */
-void ptrace_thread_child_stop(CPU *c) {
+ * before any guest code runs, exactly like an auto-attached fork child, once
+ * the creator's event stop is out (above). No skip_syscall_stop here: a
+ * thread starts at the run-loop top, never inside the clone syscall it was
+ * born from. */
+void ptrace_thread_child_stop(CPU *c, s32 *hold) {
+    while (__atomic_load_n(hold, __ATOMIC_ACQUIRE)) {
+        fork_gate_pass(c->m);   /* a sibling's fork: held here meanwhile */
+        fx_wait((volatile u32 *)hold, 1, -1);
+    }
     if (!g_ptrace_active || !g_self_link) return;
     if (g_self_link->seize) {   /* JOBCTL_TRAP_STOP, as for a fork child */
         __atomic_store_n(&g_self_link->interrupt_pending, 1, __ATOMIC_RELEASE);
@@ -1686,6 +1743,7 @@ static int pt_cmd(PtLink *e, s32 tid, u32 cmd, u64 addr, u64 arg) {
             return -ESRCH;
         }
         fx_wait(&e->done_seq, d, 500);
+        fork_gate_pass(&g_machine);   /* a sibling's fork: held here meanwhile */
         /* A full slice with the mailbox still unanswered: a tracee SIGKILLed
          * while parked in its service loop leaves a live-looking link (nothing
          * runs to publish an exit) and is never going to answer, so check the
@@ -2288,6 +2346,58 @@ static void pt_release_held(PtLink *e) {
     ptrace_wake_waiters();   /* a wait of the parent's looks again */
 }
 
+/* The tracer collects the exit on link `e`, and the death is the real
+ * parent's from here. The kernel's parent has the notice by the time the
+ * wait is back with the tracer (wait_task_zombie: do_notify_parent before the
+ * status is returned), so one the tracer holds in a stop takes its SIGCHLD
+ * before it runs on. Here the exit is published first and the process dies
+ * after, the notice can be read only off the zombie, and the parent's side
+ * may take it in two steps, its SIGCHLD watcher first (signal.c): a parent
+ * resumed at once was an execve further on when it came. So both are waited
+ * for: the process's own teardown, then the parent's word that it has the
+ * notice (JCA_DEATH_TOLD) -- what the watcher still holds then, the parent's
+ * stop waits for as it ends (sig_chld_settle). A parent that cannot say so --
+ * stopped by the host, dying -- costs the tracer no more than the bound. Nor
+ * does a zombie the host does not show (an old hidepid /proc: unreadable is
+ * dead enough here, a release too early being made good by the host's own
+ * notice). However the death came: a SIGKILL's, which no exit of the
+ * tracee's published (ptrace_reap_dead), used to be released without the
+ * wait. */
+static int pt_task_dead(s32 t);
+static void pt_release_collected(PtLink *e) {
+    s32 t = __atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE);
+    s32 rp = __atomic_load_n(&e->rparent, __ATOMIC_ACQUIRE);
+    int held = t > 0 && t == e->tgid && rp > 0 && rp != __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE);
+    if (held)
+        for (int i = 0; i < 2000 && kill((pid_t)t, 0) == 0 && !pt_task_dead(t); i++)
+            usleep(100);
+    pt_release_held(e);
+    if (held)
+        for (int i = 0; i < 500 && !(proctab_jc_art(t) & JCA_DEATH_TOLD) &&
+                        kill((pid_t)t, 0) == 0 && kill((pid_t)rp, 0) == 0; i++)
+            usleep(100);
+}
+
+/* The death of `t` on link `e` is the calling wait's to report: one wait's
+ * only, as the kernel's is whose cmpxchg moves the zombie out of EXIT_ZOMBIE.
+ * The link stays while the collection waits for the parent, and a second
+ * thread of the tracer in its own wait used to report the same death from it.
+ * `keep`: a look (WNOWAIT), which takes nothing and sees nothing once another
+ * wait has it. The tid is what is claimed, so that a slot freed and filled
+ * again since the caller read it is given back untouched. */
+static int pt_claim_death(PtLink *e, s32 t, int keep) {
+    s32 none = 0;
+    if (keep) return __atomic_load_n(&e->collected, __ATOMIC_ACQUIRE) == 0;
+    if (!__atomic_compare_exchange_n(&e->collected, &none, t, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return 0;
+    if (__atomic_load_n(&e->tracee, __ATOMIC_ACQUIRE) == t &&
+        __atomic_load_n(&e->tracer, __ATOMIC_ACQUIRE) == (s32)getpid())
+        return 1;
+    __atomic_store_n(&e->collected, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 int ptrace_death_held(s32 pid, int sure) {
     if (!g_tab || pid <= 0 || !__atomic_load_n(&g_tab->any_trace, __ATOMIC_ACQUIRE))
         return 0;
@@ -2344,8 +2454,8 @@ s32 ptrace_tracer_died(s32 r) {
         /* Alive, it is only detached by the death -- nothing was held back. */
         siginfo_t x;
         memset(&x, 0, sizeof x);
-        if (syscall(SYS_waitid, P_PID, (id_t)t, &x, WEXITED | WNOHANG | WNOWAIT | __WALL,
-                    NULL) != 0 || x.si_pid != t)
+        if (syscall(SYS_waitid, P_PID, (id_t)t, &x, WEXITED | WNOHANG | WNOWAIT, NULL) != 0 ||
+            x.si_pid != t)
             continue;
         /* Released already -- a look of ours found the tracer gone first
          * (ptrace_held_kids) -- and not yet told of: still this notice's to
@@ -2425,11 +2535,12 @@ int ptrace_collect(PtWaitSel sel, int flags, int *status, s32 *outpid, PtRusage 
         /* Synthetic exit of an auto-attached tracee we cannot host-reap. */
         if (st_state == PT_ST_EXITED) {
             if (!(flags & PT_WAIT_EXITS)) continue;
+            if (!pt_claim_death(e, t, flags & PT_WAIT_KEEP)) continue;
             *status = e->exit_status;
             *outpid = t;
             if (ru) *ru = e->ru;   /* before pt_free: the slot is reusable after */
             if (!(flags & PT_WAIT_KEEP)) {
-                pt_release_held(e);   /* the real parent's turn now */
+                pt_release_collected(e);   /* the real parent's turn now */
                 pt_free(e);
             }
             return 1;
@@ -2932,6 +3043,7 @@ int ptrace_reap_dead(PtWaitSel sel, int keep, int *status, s32 *outpid, PtRusage
          * publishes its exit before it dies, so a second look is conclusive;
          * the publisher's wake (global_gen) sends the wait back to collect. */
         if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == PT_ST_EXITED) continue;
+        if (!pt_claim_death(e, t, keep)) continue;
         *status = SIGKILL;            /* WIFSIGNALED(SIGKILL) */
         *outpid = t;
         /* Killed outright: no guest code ran to stamp a fresh snapshot, so this
@@ -2939,7 +3051,7 @@ int ptrace_reap_dead(PtWaitSel sel, int keep, int *status, s32 *outpid, PtRusage
          * died with the task). */
         if (ru) *ru = e->ru;
         if (!keep) {
-            pt_release_held(e);
+            pt_release_collected(e);   /* the real parent's turn, as above */
             pt_free(e);
         }
         return 1;

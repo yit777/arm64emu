@@ -116,6 +116,7 @@ extern int cng_g_setgid_root;
 /* File-type / set-id mode bits: the fake-id ownership fixups test for a regular
  * file, the -w/--work-dir check for a directory. */
 #define CNG_S_IFMT  0170000u
+#define CNG_S_IFLNK 0120000u
 #define CNG_S_IFREG 0100000u
 #define CNG_S_IFDIR 0040000u
 #define CNG_S_ISUID 0004000u
@@ -264,7 +265,7 @@ void cng_rseq_drop_host(void);
 struct cng_ucontext;
 struct cng_uregs;
 long cng_thread_clone(const struct cng_uregs *ur, const void *fp,
-                      unsigned long mask, unsigned long gtp);
+                      unsigned long mask, unsigned long gtp, int *pt_event);
 int cng_thread_unwinds(void);
 void cng_thread_exit(void) __attribute__((noreturn));
 void cng_thread_fork_child(void);
@@ -414,7 +415,7 @@ extern char **cng_g_host_envp;
  * part of the resolution the guest described, and RESOLVE_NO_XDEV means the
  * guest's own mount table (rootfs + binds + the /proc and /dev zones), which is
  * also what the synthesized /proc/self/mounts shows it. NULL for every other
- * caller, which is all of them — nothing else in the syscall table has these.
+ * caller but fake root's bypass — nothing else in the syscall table has these.
  *
  * RESOLVE_BENEATH and RESOLVE_IN_ROOT are here only for the resolutions that
  * have to be walked: they scope the whole lookup to a dirfd, which the kernel
@@ -436,30 +437,24 @@ struct cng_res_limit {
     unsigned in_root : 1;       /* RESOLVE_IN_ROOT */
     const char *scope;          /* guest dir BENEATH/IN_ROOT are anchored at */
     const char *xdev_base;      /* guest dir the walk starts in (0 = its base) */
-    long err;                   /* the violation: -ELOOP or -EXDEV */
-    unsigned check_dotdot : 1;  /* validate what each ".." leaves (below) */
-    long dotdot_err;            /* that verdict, kept apart from `err` because
-                                 * it is the only one a caller acts on rather
-                                 * than letting the kernel re-derive it */
+    /* Not openat2's: what fake root's walk does at a directory it cannot get
+     * past, on the way to a ".." (dir_passable in dispatch.c). */
+    unsigned lax : 1;           /* go on, as if it had been searched */
+    char *refused;              /* [CNG_PATH_MAX], or 0: its host path */
+    char *canon;                /* [CNG_PATH_MAX], or 0: the canonical guest name
+                                 * the walk came out at, left alone where it
+                                 * came out at none (a /proc link) */
 };
 
 /* Resolve a guest path to a host path, following symlinks within the guest
  * (absolute link targets re-rooted into the rootfs). deref_final follows the
- * last component's own symlink. Returns 0/-errno. Uses cng_g_fs + readlink.
- * The _lim form applies an openat2 constraint set on the way; `lim` may be 0,
- * which is what cng_resolve passes. */
+ * last component's own symlink. Returns 0/-errno, the kernel's own for a name
+ * that leads nowhere: nothing is to be tried in its place. Uses cng_g_fs +
+ * readlink. The _lim form applies an openat2 constraint set on the way; `lim`
+ * may be 0, which is what cng_resolve passes. */
 int cng_resolve(const char *path, int deref_final, char *out, size_t outsz);
 int cng_resolve_lim(const char *path, int deref_final, char *out, size_t outsz,
                     struct cng_res_limit *lim);
-
-/* The errno a guest path's ".." components earn it, or 0. Each one is walked
- * THROUGH the directory it leaves, so that directory has to exist and be one:
- * "f/.." is ENOTDIR and "missing/.." is ENOENT, where the canonicalization that
- * keeps a guest inside its rootfs collapses the pair away and never looks. The
- * dispatcher asks this of every path argument it handles; exec asks it of its
- * own, being the one call that does not pass through there. See the block
- * comment on the definition in dispatch.c. */
-long cng_dotdot_verdict(long dirfd, const char *path);
 
 /* Shebang nesting and the room of a #! word, as the emulated execve keeps
  * them (execve.c, which says how the bound was measured). */
@@ -478,9 +473,19 @@ int cng_shebang(char *hdr, long n, char *interp, char *arg, int *hasarg);
 /* Resolve (dirfd, path) to a HOST path: absolute names and AT_FDCWD through the
  * rootfs, a real dirfd through the guest path it names — so a relative name is
  * contained exactly as an absolute one is. `deref` follows the final component's
- * own symlink. Returns 0/-1. */
+ * own symlink. Returns 0 or the -errno of a name that leads nowhere. */
 int cng_resolve_at(long dirfd, const char *path, int deref, char *out,
                    size_t sz);
+
+/* The same for a name to be made, against the cwd: the directory it is in is
+ * resolved, and it stands in `out` as the kernel is to judge it, unfollowed,
+ * with the slash the guest put after it, or as "." where it is no name at all
+ * (cng_path_last; dispatch.c has the story). Returns 0 or -errno. */
+int cng_resolve_parent(const char *path, char *out, size_t sz);
+
+/* The errno a bind(2) of the name at `host` earns for a :ro bind over it, or 0
+ * where there is none. */
+long cng_ro_bind(const char *host);
 
 /* The fd behind a host path that names one of this process's own descriptors
  * ("/proc/self/fd/<n>" and its thread-self / own-pid spellings), else -1. */
@@ -591,8 +596,9 @@ long cng_user_strcopyin(char *dst, const char *src, unsigned long cap);
 /* Ambient-seccomp block-list: cng_blocked[nr] != 0 means Android blocks that
  * syscall, so dispatch emulates ENOSYS instead of re-issuing it — or, for the
  * few with an answer of their own (accept, the uid/gid setters), gives that.
- * Populated by cng_probe_blocked() at monitor install (a no-op result off
- * Android). */
+ * Populated by cng_probe_blocked() at startup, before the first path lookup
+ * (a no-op result off Android): until then nothing is marked, and a call the
+ * ambient filter refuses ends the process. */
 #define CNG_NR_MAX 512
 extern unsigned char cng_blocked[CNG_NR_MAX];
 void cng_probe_blocked(void);
@@ -648,6 +654,13 @@ void cng_sig_in_handler(int d);
  * found under the parent's tid `ptid`, is this thread's now, at the same
  * index; the parent's other threads' are given back (sigsys.c). */
 void cng_sig_fork_child(long ptid);
+/* Around a fork (dispatch.c, cng_clone_convert): the forking process marks
+ * itself before it forks (cng_sig_fork_begin), and its child unmarks the
+ * copy once its fork hooks have run (cng_sig_fork_end). Until then a ptrace
+ * request carried by SIGSYS is left for later in the child (sigsys.c,
+ * sigsys_kick). */
+void cng_sig_fork_begin(void);
+void cng_sig_fork_end(void);
 /* Set once the SIGSYS handler has taken a trap out of guest code: the filter
  * is live (it is not under qemu-user, which installs it and ignores it). */
 extern int cng_g_traps_live;

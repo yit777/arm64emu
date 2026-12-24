@@ -200,6 +200,13 @@ static void help(void) {
                         "no descriptor to spare is served by). Same answers; "
                         "every lookup walks the rootfs's own host path again. "
                         "Both tiers."},
+        {"ARM64EMU_TMPFS_FORCE_OLD", "Take the first process of a session for "
+                        "the whole of it where an emulated tmpfs is concerned "
+                        "(the tier a host kernel older than 3.15, which has no "
+                        "lock that all of a session's processes can hold, is "
+                        "served by): the backing directory is left at the end "
+                        "for the next session's start, which removes it once "
+                        "that process is gone."},
         {"ARM64EMU_PROCSYNTH_FORCE_FAIL", "Make the synthesized /proc views find no "
                         "anonymous backing (the tier a host with neither "
                         "memfd_create nor a writable directory is served by): "
@@ -210,6 +217,13 @@ static void help(void) {
                         "(EACCES, as Android's SELinux policy does for the "
                         "files whose open the emulator serves): the guest is "
                         "then answered from the synthesized view instead."},
+        {"ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE", "Hide every guest zombie's "
+                        "/proc/<pid> from the emulator's own view of the host, "
+                        "as a hidepid /proc before kernel 4.10 does, so that "
+                        "the directories, the /proc listing entry and the "
+                        "status, stat and statm the emulator serves for one in "
+                        "their place are used (the tier such a host is served "
+                        "by)."},
         {"ARM64EMU_NETLINK_FORCE_BLOCK", "Force the netlink fallback path."},
         {"ARM64EMU_PROCTAB_FORCE_FILE", "Skip the diskless guest-PID registry "
                         "broker for the named-file tier (the tier a host with "
@@ -247,14 +261,24 @@ static void help(void) {
                         "write-sealed memfd the way a kernel older than 6.x "
                         "does, so the emulator's own backing is what serves "
                         "the guest that mapping."},
+        {"ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD", "Serve F_SEAL_FUTURE_WRITE on a "
+                        "kernel memfd as on a host before 5.1, which has no "
+                        "such seal: the emulator keeps it in the registry, "
+                        "for every process the memfd reaches."},
+        {"ARM64EMU_PIDFD_FORCE_OLD", "Serve waitid(P_PIDFD), pidfd_getfd(2) and "
+                        "PIDFD_NONBLOCK as on a host that makes pidfds and has "
+                        "none of these (Android's 4.19 kernels): the wait by "
+                        "the descriptor's pid, the descriptor by the target's "
+                        "own emulator."},
         {"ARM64EMU_SIGRT_MAX=N", "Reserve the emulator's own host signals below N "
                         "instead of at the top of the RT range (exercises the "
                         "tier a host that cannot deliver its top RT signals is "
                         "served by)."},
         {"ARM64EMU_OWNFD_FORCE_DENY", "Refuse the path spelling of the emulator's "
                         "own fds (/proc/self/fd/N), as Android's policy does "
-                        "for a memfd, so exec and open take the descriptor "
-                        "fallback."},
+                        "for a memfd, so exec takes the descriptor and an "
+                        "open of a memfd's link gets a description the "
+                        "emulator keeps itself."},
         {"ARM64EMU_MEMFD_CHMOD_FORCE_DENY", "Refuse every mode change on a memfd, "
                         "as Android's policy does, so the guest-set mode is "
                         "held in the broker registry instead of by the host."},
@@ -263,6 +287,10 @@ static void help(void) {
                         "so they are served from TCGETS/TCSETS -- without "
                         "which a glibc 2.42+ guest's isatty() is false and "
                         "an interactive bash prints no prompt."},
+        {"ARM64EMU_TCSETSF_FORCE_DENY", "Refuse TCSETSF (tcsetattr with "
+                        "TCSAFLUSH) with EACCES before the host is asked, as "
+                        "Android 8's policy does on a pty, so it is served "
+                        "from TCFLSH and TCSETSW -- and so is TCSETSF2."},
         {"ARM64EMU_TIOCGSID_FORCE_DENY", "Refuse TIOCGSID (tcgetsid) with EACCES, "
                         "as Android's policy does on a pty slave and a pipe, "
                         "so it is served from TCGETS, TIOCGPGRP and getsid."},
@@ -287,7 +315,19 @@ static void help(void) {
                         "condition under which a dead tracer's notice and the "
                         "release of the child it traced must keep the "
                         "kernel's order."},
-        {"ARM64EMU_SICODE_FORCE_KNOWN", "Send the emulator's own signals between "
+        {"ARM64EMU_SIGCHLD_WATCH_DELAY=MS", "Hold the emulator's SIGCHLD watcher "
+                        "MS milliseconds as it starts on each SIGCHLD it took, "
+                        "so the next one is sent meanwhile and the host drops "
+                        "what the watcher hands back behind it -- the "
+                        "condition under which whoever takes that next one "
+                        "must tell the guest of the watcher's."},
+        {"ARM64EMU_FORK_DELAY=MS", "Keep a guest fork's sibling threads held "
+                        "MS milliseconds before the host fork is made (a "
+                        "fork holds every other thread of its process where "
+                        "none is inside the libc, so the child inherits no "
+                        "lock one of them held) -- long enough to see that "
+                        "they are."},
+        {"ARM64EMU_SICODE_FORCE_KNOWN","Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "
                         "si_code, qemu-user, is served by): a queued siginfo "
@@ -295,6 +335,16 @@ static void help(void) {
                         "receiver's registry inbox instead, and a job-control "
                         "signal to a traced process rides the kick as "
                         "SI_QUEUE."},
+        {"ARM64EMU_SIGNALFD_FORCE_CODE16", "Cut the si_code of every signalfd "
+                        "record read from the host to its low 16 bits, as a "
+                        "kernel before 4.16 does, so that the emulator's "
+                        "marks on a queued siginfo are made whole again from "
+                        "what is left (the tier such a host is served by)."},
+        {"ARM64EMU_SIGQUEUE_FORCE_INBOX", "Send a queued siginfo whose code "
+                        "is not negative and that has a payload through the "
+                        "receiver's registry inbox, as on a kernel before 4.16, "
+                        "which hands on only the pid and the uid of such a "
+                        "code (the tier such a host is served by)."},
         {"ARM64EMU_NOCLDWAIT_FORCE_EMULATE", "Reap an SA_NOCLDWAIT parent's "
                         "children and drop an SA_NOCLDSTOP parent's stop "
                         "notices in the emulator instead of leaving it to the "
@@ -353,10 +403,6 @@ static void help(void) {
                         "Android's policy refuses an app the reopen of a "
                         "memfd, so the read-only view is served from a file "
                         "in a private directory under $TMPDIR."},
-        {"ARM64EMU_TCSETSF_FORCE_DENY", "Refuse TCSETSF (tcsetattr with "
-                        "TCSAFLUSH) with EACCES before the host is asked, as "
-                        "Android 8's policy does on a pty, so it is served "
-                        "from TCFLSH and TCSETSW -- and so is TCSETSF2."},
         {"ARM64EMU_SETID_FORCE_DENY", "Without -u, take the uid and gid "
                         "setters as refused by the host, as Android's app "
                         "filter refuses them, so they are answered from the "
@@ -429,7 +475,8 @@ static void help(void) {
                  "ARM64EMU_PROCSTAT_FORCE_SYNTH, ARM64EMU_OVERFLOWID_FORCE_SYNTH, "
                  "ARM64EMU_PROCSYNTH_FORCE_STAT_DENY, ARM64EMU_NETLINK_FORCE_BLOCK, "
                  "ARM64EMU_PROCTAB_FORCE_FILE, ARM64EMU_SHM_FORCE_FILE, "
-                 "ARM64EMU_TERMIOS2_FORCE_DENY and ARM64EMU_TIOCGSID_FORCE_DENY:",
+                 "ARM64EMU_TERMIOS2_FORCE_DENY, ARM64EMU_TCSETSF_FORCE_DENY and "
+                 "ARM64EMU_TIOCGSID_FORCE_DENY:",
               w, 2, 0);
     fputc('\n', f);
     help_defs(f, env_native, HELP_N(env_native), w);
@@ -609,7 +656,14 @@ static void add_bind(struct Machine *m, const char *spec, const char *host,
  *
  * This used to be five separate registrations, one per module, which encoded the
  * same hierarchy in the *reverse* order of five adjacent calls — sorting them
- * was enough to deadlock every fork. tests/fixtures/forklock.c is the guard. */
+ * was enough to deadlock every fork. tests/fixtures/forklock.c is the guard.
+ *
+ * The libc's own locks are out of this triple's reach, so a guest's fork has
+ * held every other guest thread before it gets here, each where it is inside
+ * nothing of the libc's (sys_proc.c, "a fork with its siblings held"): taking
+ * the locks below while siblings ran made them contend exactly now, and
+ * Android 8's Bionic takes a lock of its own on every contended mutex that
+ * no fork ever resets. */
 static void emu_atfork_prepare(void) {
     sig_helpers_park();      /* the emulator's own threads asleep (signal.c),
                               * before any lock one of them may still want */
@@ -620,6 +674,8 @@ static void emu_atfork_prepare(void) {
     sigact_locks_take();     /* sigact_lock — inside sfd_lock by rank (signal.c) */
     thr_locks_take();        /* thr_lock — the robust walk copies guest memory */
     task_locks_take();       /* task_lock — nothing nests inside it */
+    ofd_locks_take();        /* the reopened descriptions' table (sys_ofd.c):
+                              * nothing nests inside it either */
     mem_locks_take();        /* casp16, then as_lock — innermost */
     fdheld_fork_prepare();   /* the fd-window barrier: last, so that a window
                               * is never waiting on a lock this already holds
@@ -628,6 +684,7 @@ static void emu_atfork_prepare(void) {
 static void emu_atfork_parent(void) {
     fdheld_fork_parent();
     mem_locks_drop();        /* innermost first, mirroring prepare */
+    ofd_locks_drop();
     task_locks_drop();
     thr_locks_drop();
     sigact_locks_drop();
@@ -647,6 +704,7 @@ static void emu_atfork_child(void) {
     proctab_fork_child();
     fdheld_fork_child();     /* close what sibling threads held (machine.h) */
     mem_locks_reinit();
+    ofd_locks_reinit();
     task_locks_reinit();
     thr_locks_reinit();
     sigact_locks_reinit();
@@ -1135,8 +1193,11 @@ int chroot_main(int argc, char **argv)
     proctab_init(m->shared_proc ? m->rootfs : NULL);
 
     /* Backing directories of emulated tmpfs mounts (path.c) are removed when
-     * this invocation ends; sweep what invocations killed before they could do
-     * that left behind, so they cannot pile up. */
+     * this invocation ends, by the last of its processes: the lock they hold
+     * while they live is taken here, before there is a second one. Then sweep
+     * what invocations killed before they could do that left behind, so they
+     * cannot pile up. */
+    tmpfs_session_lock(m);
     tmpfs_sweep_stale();
 
     /* ptrace(2) tracer<->tracee link registry: same discipline — created before

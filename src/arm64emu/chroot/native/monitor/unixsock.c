@@ -513,12 +513,25 @@ int cng_sun_in(struct cng_sun_xlate *x, int fd, const void *addr, long alen,
             break;
         }
 
+    /* (A directory that cannot be searched is no refusal to root, and nothing
+     * lends the fake one the way into it here: `lax`.) */
     char host[CNG_PATH_MAX];
-    long rr = cng_resolve(guest, follow, host, sizeof host);
-    if (rr == -EACCES)
-        return -EACCES; /* through a directory the guest has no name for */
-    if (rr != 0 && cng_fs_translate(cng_g_fs, guest, host, sizeof host) != 0)
-        return -ENAMETOOLONG; /* the contained name cannot be spelled */
+    size_t ln;
+    long rr;
+    if (!follow && cng_path_last(guest, &ln) != CNG_LAST_NAME) {
+        /* A bind of no name, or of one with a slash after it: refused by the
+         * kernel, which is shown it as it stands. */
+        rr = cng_resolve_parent(guest, host, sizeof host);
+    } else {
+        struct cng_res_limit lim = {0};
+        lim.lax = 1;
+        rr = cng_resolve_lim(guest, follow, host, sizeof host, &lim);
+    }
+    if (rr)
+        return (int)rr;
+    /* A bind makes a name, which no :ro bind lets it. */
+    if (!follow && (rr = cng_ro_bind(host)) != 0)
+        return (int)rr;
 
     /* Every way out of here below is an error, never a 0. A 0 means "nothing
      * to translate" and sends the caller's own address to the kernel — which

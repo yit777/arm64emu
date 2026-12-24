@@ -5,6 +5,8 @@
 # tests/arm64emu/chroot/hostenv.sh, which picks it along with the compiler that builds the
 # guest programs.
 # Usage: tests/arm64emu/chroot/run_tests.sh [build/arm64emu]
+# ARM64EMU_TEST_ONLY='c/pidfd* ptrace/mtexec' runs the tests it names alone,
+# ARM64EMU_TEST_LIST=1 prints their names (tests/arm64emu/select.sh).
 # Runs from the repository root; every binary it builds lands under
 # build/tests/arm64emu/chroot/, the provisioned rootfs under build/cache/arm64emu/chroot/.
 set -u
@@ -13,12 +15,35 @@ cd "$(dirname "$0")/../../.."
 mkdir -p build/tests/arm64emu/chroot/asm build/tests/arm64emu/chroot/c build/tests/arm64emu/chroot/fixtures \
          build/tests/arm64emu/chroot/ptrace build/tests/arm64emu/chroot/bench
 
+# Each test below is an item that `want` is asked for (select.sh): a plain run
+# makes them all. A section between its `if want ITEM; then` and the `fi` is not
+# indented for it: here-documents and expected blocks could not be, and the
+# rest would lose its history. Nothing in one may lean on another -- a run of
+# chosen tests, or a parallel round's share of them (run_parallel.sh), has not
+# made the others -- but for the program of a C or ptrace test that a tier runs
+# again, which it asks `again` for.
+#
+# What a sandbox changes for those that run on the host: it has one network
+# interface, lo (ifhwaddr, ifreq, forklock, netns_ack); no_new_privs is set
+# (nnptask) and the capability bounding set empty (prctl); no id but the
+# user's own is mapped (fakeid, seccomp-mimic), so what is root's belongs to
+# nobody (procsynth_stat); and it cannot make another one (personality).
+#
+# What a busy machine does to those that run alone: pathrace and sigsvc want
+# so much done in a time; c/personality asks for a thread that has only just
+# been joined, whose /proc entry may be gone or not; and xsession does not wait
+# for the session it looks for, unless the program's name is arm64emu.
+WANT_HOST=" c/ifhwaddr c/ifreq c/nnptask c/prctl fakeid fixture/forklock fixture/netns_ack fixture/personality fixture/procsynth_stat seccomp-mimic "
+WANT_ALONE=" c/personality fixture/pathrace fixture/sigsvc xsession "
+. tests/arm64emu/select.sh
+want_elsewhere fpconsist              # run_consist.sh's
+
 . tests/arm64emu/chroot/hostenv.sh
 [ -n "$AGCC" ] || {
-    echo "SKIP: no aarch64 C compiler (install aarch64-linux-gnu-gcc, or set ARM64EMU_CC)"; exit 0; }
+    echo "SKIP: no aarch64 C compiler (install aarch64-linux-gnu-gcc, or set ARM64EMU_CC)"; want_done 0; }
 [ "$ORACLE_KIND" != none ] || {
     echo "SKIP: no oracle (install qemu-aarch64, or run on a host that executes AArch64 binaries)"
-    exit 0; }
+    want_done 0; }
 echo "host $ARM64EMU_HOST_ARCH | compiler $AGCC | oracle $ORACLE_DESC"
 # qemu-user hands a guest's execve of an AArch64 binary to the host kernel,
 # which runs it only through a binfmt_misc handler for qemu (what
@@ -50,6 +75,20 @@ pass=0 fail=0 skip=0
 # summary.
 skip_build() {   # skip_build <what>
     skip=$((skip+1)); echo "SKIP build $1"
+}
+
+# A tier that runs a C or ptrace test's program again takes the one its loop
+# built. A run that did not make every test may not have made that one: it is
+# built here then, as the loop does, and never found left over in build/.
+again() {   # again c/NAME | ptrace/NAME
+    [ -z "$want_all" ] || return 0
+    local src="tests/arm64emu/chroot/$1.c" bin="build/tests/arm64emu/chroot/$1" opt=
+    case "$1" in
+    c/*) bin="${bin}_static.bin"
+         opt="$(grep -m1 -o 'BUILDFLAGS:[^*]*' "$src" | sed 's/^BUILDFLAGS: *//')" ;;
+    *)   bin="$bin.bin" ;;
+    esac
+    "$AGCC" -static -O2 $opt -o "$bin" "$src" $ARM64EMU_TESTLIBS 2>/dev/null || rm -f "$bin"
 }
 
 # Test binaries are deleted after use in a normal run; a pack-recording run
@@ -86,6 +125,7 @@ diff_verdict() {   # diff_verdict <name> <out_q> <rc_q> <out_e> <rc_e> <argv0|""
     diff <(echo "$oq") <(echo "$oe") | head -6 | sed 's/^/     /'
 }
 
+RUN_SCRATCH=
 run_diff() {   # run_diff <name> <binary> [args...]
     local name="$1"; shift
     local out_q out_e rc_q rc_e
@@ -98,8 +138,11 @@ run_diff() {   # run_diff <name> <binary> [args...]
     # a wedged one absorbs the SIGTERM and plain `timeout` then waits on it
     # forever -- which is how one deadlocked c/timers(dyn) child stopped a
     # whole device run instead of failing one row.
-    out_q=$(oracle_run "$@" 2>/dev/null); rc_q=$?
-    out_e=$(timeout -k 5 60 "$EMU" chroot / "$@" 2>/dev/null); rc_e=$?
+    # RUN_SCRATCH: the directory a WANTS-SCRATCH test makes its files in.
+    out_q=$([ -z "$RUN_SCRATCH" ] || export TMPDIR="$RUN_SCRATCH"
+            oracle_run "$@" 2>/dev/null); rc_q=$?
+    out_e=$(timeout -k 5 60 "$EMU" chroot ${RUN_SCRATCH:+-E "TMPDIR=$RUN_SCRATCH"} \
+            / "$@" 2>/dev/null); rc_e=$?
     if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
         pass=$((pass+1)); echo "PASS $name"
     else
@@ -122,6 +165,7 @@ skip_unsupported() {   # skip_unsupported <label> <source-file>
 
 # ---- assembly tests (static, nostdlib) ----
 for s in tests/arm64emu/chroot/asm/*.S; do
+    base=${s##*/}; want "asm/${base%.S}" || continue
     b="build/tests/arm64emu/chroot/asm/$(basename "$s" .S).bin"
     skip_unsupported "asm/$(basename "$s" .S)" "$s" && continue
     # -DUSERMODE selects the Linux-exit variant of the dual-mode m19-m22
@@ -176,7 +220,8 @@ fi
 
 # ---- C tests: static and dynamic ----
 for cfile in tests/arm64emu/chroot/c/*.c; do
-    base="$(basename "$cfile" .c)"
+    base=${cfile##*/}; base=${base%.c}
+    want "c/$base" || continue
     bs="build/tests/arm64emu/chroot/c/${base}_static.bin"
     bd="build/tests/arm64emu/chroot/c/${base}_dyn.bin"
     skip_unsupported "c/${base}" "$cfile" && continue
@@ -249,7 +294,12 @@ for cfile in tests/arm64emu/chroot/c/*.c; do
     cflags=$(grep -m1 -o 'BUILDFLAGS:[^*]*' "$cfile" | sed 's/^BUILDFLAGS: *//')
     "$AGCC" -static -O2 $cflags -o "$bs" "$cfile" $ARM64EMU_TESTLIBS 2>/dev/null || {
         skip_build "$cfile"; continue; }
+    # The static row's rootfs is "/", and Android has no /tmp there: a test
+    # that asks for it is handed the harness's scratch directory, as a fixture
+    # is (check_fixture). The dyn row has the glibc rootfs's own /tmp.
+    grep -qm1 'WANTS-SCRATCH' "$cfile" && RUN_SCRATCH=$ARM64EMU_SCRATCH
     run_diff "c/${base}(static)" "$bs"
+    RUN_SCRATCH=
     GLIBC_ROOT="$ARM64EMU_TEST_ROOT/glibc"
     # A test that writes its own /tmp paths needs one on the host too: the
     # emulator side has the rootfs's, the live oracle side runs on the host and
@@ -337,6 +387,8 @@ elif [ "$ARM64EMU_HOST_HARDLINK" = 0 ]; then
     # arm64 rig, which is also the host the /tmp gate used to stop by accident.
     l2s_skip="the host refuses link(2), so the oracle has no real hardlink to compare with"
 fi
+if want c/l2s_rename:link2symlink; then
+again c/l2s_rename
 if [ -x build/tests/arm64emu/chroot/c/l2s_rename_static.bin ] && [ -n "$l2s_skip" ]; then
     skip=$((skip+1)); echo "SKIP c/l2s_rename(--link2symlink) ($l2s_skip)"
 elif [ -x build/tests/arm64emu/chroot/c/l2s_rename_static.bin ]; then
@@ -353,6 +405,7 @@ elif [ -x build/tests/arm64emu/chroot/c/l2s_rename_static.bin ]; then
             diff <(echo "$out_q") <(echo "$out_e") | head -8 | sed 's/^/     /'
         fi
     done
+fi
 fi
 
 # ---- -link2symlink: the calls that are told not to follow the last name ----
@@ -374,6 +427,8 @@ fi
 # emulates the flag over fstatat and fstatat is a call the emulator ALREADY
 # presents the backing through.
 for l2snf in l2s_access l2s_nofollow; do
+    want "c/${l2snf}:link2symlink" || continue
+    again "c/${l2snf}"
     L2SBIN="build/tests/arm64emu/chroot/c/${l2snf}_static.bin"
     [ -x "$L2SBIN" ] || continue
     if [ -n "$l2s_skip" ]; then
@@ -402,7 +457,9 @@ done
 # it runs only where the scheme is compiled in (the android-sim build, which
 # the Makefile tells, or an Android host).
 . tests/arm64emu/chroot/l2s_proot.sh
+if want l2s_proot; then
 l2s_proot_suite
+fi
 
 # ---- System V shm: file-backed fallback tier ----
 # The shm tests already ran memfd-backed vs the qemu oracle in the C loop above.
@@ -410,6 +467,8 @@ l2s_proot_suite
 # file instead of an anonymous memfd, and confirm the guest sees identical
 # semantics (the backing choice is transparent to the guest).
 for base in shm_sysv shm_stat; do
+    want "c/${base}:file-tier" || continue
+    again "c/${base}"
     SHMBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
     [ -x "$SHMBIN" ] || continue
     rec_have "$SHMBIN" || {
@@ -429,6 +488,8 @@ done
 # getrandom(2). Re-run it with ARM64EMU_GETRANDOM_FORCE_DEV=1 so the answer comes
 # from /dev/urandom / /dev/random -- the tier a host kernel without getrandom
 # (Android 7's 3.x) is served by -- and require identical semantics.
+if want c/getrandom:tiers; then
+again c/getrandom
 GRBIN="build/tests/arm64emu/chroot/c/getrandom_static.bin"
 if [ -x "$GRBIN" ] && ! rec_have "$GRBIN"; then
     skip=$((skip+1)); echo "SKIP c/getrandom(dev-tier) (not in the test pack)"
@@ -453,9 +514,43 @@ elif [ -x "$GRBIN" ]; then
         diff <(echo "$out_q") <(echo "$out_e") | head -6 | sed 's/^/     /'
     fi
 fi
+fi
+
+# ---- pidfd: the old-pidfd tier ----
+# Android's 4.19 kernels make pidfds -- pidfd_open, CLONE_PIDFD and
+# pidfd_send_signal backported for its lmkd -- and have none of the calls that
+# came after: waitid's P_PIDFD (5.4), pidfd_getfd (5.6), PIDFD_NONBLOCK (5.10).
+# The emulator serves those from what the descriptor names (sys_proc.c): the
+# wait as one for its pid, the descriptor by the target's own emulator. Re-run
+# the C loop's pidfd tests with ARM64EMU_PIDFD_FORCE_OLD=1, which makes any
+# host such a one, and require the same answers (fixtures/clonepidfd and
+# ptrace/waitsel have rows of this tier of their own).
+for base in pidfd pidfdgetfd; do
+    want "c/${base}:old-pidfd" || continue
+    again "c/${base}"
+    PFBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$PFBIN" ] || continue
+    if ! a64_emu_syscall_ok pidfd; then
+        skip=$((skip+1))
+        echo "SKIP c/${base}(old-pidfd tier) (the emulator's host cannot: pidfd)"
+        continue
+    fi
+    if ! rec_have "$PFBIN"; then
+        skip=$((skip+1)); echo "SKIP c/${base}(old-pidfd tier) (not in the test pack)"
+        continue
+    fi
+    out_q=$(oracle_run "$PFBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_PIDFD_FORCE_OLD=1 timeout -k 5 60 "$EMU" chroot / "$PFBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(old-pidfd tier)"
+    else
+        diff_verdict "c/${base}(old-pidfd tier)" "$out_q" "$rc_q" "$out_e" "$rc_e" "" "$PFBIN"
+    fi
+done
 
 # ---- Alpine rootfs shell tests (if present) ----
 ALPINE="$ARM64EMU_TEST_ROOT/alpine"
+if want sh; then
 if [ -x "$ALPINE/bin/busybox" ] && oracle_proot_ok &&
    ! oracle_proot -r "$ALPINE" /bin/sh -c 'exit 0' >/dev/null 2>&1; then
     # proot is the oracle for these, and where proot itself cannot run the
@@ -495,8 +590,10 @@ cd /etc && pwd && cd .. && pwd
 mkdir -p /tmp/tdir && echo x > /tmp/tdir/f && cat /tmp/tdir/f && rm -r /tmp/tdir && echo rm-ok
 CMDS
 fi
+fi
 
 # ---- --fake-id mode (self-checking; qemu does not model it) ----
+if want fakeid; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_fakeid() {   # check_fakeid <label> <expected> <args...>
         local label="$1" expect="$2"; shift 2
@@ -534,16 +631,29 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 vfork child=1 waited=1 exited=1 status=0
 fork done rc=0" "$ALPINE" /tmp/ci_vfork
     rm -f "$ALPINE/tmp/ci_vfork"; fx_rm build/tests/arm64emu/chroot/fixtures/vfork.bin
-    # access(2) has to answer from the GUEST's credentials against the file's
-    # REMAPPED ownership. It used to answer from the host's, with a bypass for
-    # fake root bolted on after: a guest that dropped to a non-root fake uid was
-    # told it could read and write files its own model says belong to fake root,
-    # and faccessat2's AT_EACCESS made no difference to anything.
+    # access(2) has to answer from the GUEST's credentials: the host's, with a
+    # bypass for fake root bolted on after, made nothing of fake groups or of
+    # faccessat2's AT_EACCESS. But not from the owner the guest is shown, for a
+    # file of the invoking user's: that is fake root whoever made the file, and
+    # a guest that dropped root was refused what it had just made and opened --
+    # apt's gpgv its keyring. The owner's bits decide there, for access, execve
+    # and the reopen of a memfd the emulator serves (the second row's tier), and
+    # /proc/self/status names the ids the guest dropped to.
     "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/fakeidacc.bin tests/arm64emu/chroot/fixtures/fakeidacc.c 2>/dev/null &&
-        cp build/tests/arm64emu/chroot/fixtures/fakeidacc.bin "$ALPINE/tmp/ci_fakeidacc" &&
-        check_fakeid "access uses the fake credentials" "root r600=1 w600=1 x644=0 x755=1
-euid1000 real_r600=1 eff_r600=0
-uid1000 r600=0 r640=1 w640=0 x755=1" --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        cp build/tests/arm64emu/chroot/fixtures/fakeidacc.bin "$ALPINE/tmp/ci_fakeidacc" && {
+        fakeidacc_want="root r600=1 w600=1 x644=0 x755=1
+euid1000 real_r600=1 eff_r600=1 real_r000=1 eff_r000=0
+uid1000 r600=1 r640=1 w640=1 x755=1 r000=0 w400=0
+own access=1 open=1 x600=0 exec700=ran exec600=13 memfd600=1 memfd000=0
+Uid: 1000 1000 1000 1000
+Gid: 0 0 0 0
+Groups: 7 9"
+        check_fakeid "access uses the fake credentials" "$fakeidacc_want" \
+            --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        rm -f "$ALPINE"/tmp/ci_fa[0-9][0-9][0-9]
+        ARM64EMU_OWNFD_FORCE_DENY=1 check_fakeid "access uses the fake credentials (path-denied tier)" \
+            "$fakeidacc_want" --fake-id "$ALPINE" /tmp/ci_fakeidacc
+        }
     rm -f "$ALPINE/tmp/ci_fakeidacc" "$ALPINE"/tmp/ci_fa[0-9][0-9][0-9]
     fx_rm build/tests/arm64emu/chroot/fixtures/fakeidacc.bin
     # A setuid/setgid exec raises by bprm_fill_uid's rule: setgid wants group
@@ -620,6 +730,35 @@ send_pid1=-1
 done" --fake-id 7 "$ALPINE" /tmp/ci_fakecred
     }
     rm -f "$ALPINE/tmp/ci_fakecred"; fx_rm build/tests/arm64emu/chroot/fixtures/fakecred.bin
+    # What each setter makes of root's four ids and of a dropped root's, by the
+    # kernel's rules (sys_proc.c, ids_rule): the block is a 7.0 kernel's. The
+    # native tier's suite runs the same program (m9_androidnet.sh).
+    "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/fakesetid.bin \
+            tests/arm64emu/chroot/native/guests/fakesetid.c 2>/dev/null &&
+        cp build/tests/arm64emu/chroot/fixtures/fakesetid.bin "$ALPINE/tmp/ci_fakesetid" &&
+        check_fakeid "the setters' rules" "uid -1=-1/22 uid 0 0 0 0
+gid -1=-1/22 gid 0 0 0 0
+regid 5, 6=0/0 gid 5 6 6 6
+resgid 7, -1, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+resgid -1, -1, -1=0/0 gid 7 6 8 9
+resgid 7, 6, 8=0/0 gid 7 6 8 6
+fsgid 9=6/0 gid 7 6 8 9
+gid 5=0/0 gid 5 5 5 5
+reuid -1, 1000=0/0 uid 0 1000 1000 1000
+fsuid 0=1000/0 uid 0 1000 1000 0
+resuid 0, -1, 1000=0/0 uid 0 1000 1000 0
+fsuid 77=0/0 uid 0 1000 1000 0
+gid 0=-1/1 gid 5 5 5 5
+uid -1=-1/22 uid 0 1000 1000 0
+uid 0=0/0 uid 0 0 1000 0
+resuid 1000, 1001, 0=0/0 uid 1000 1001 0 1001
+uid 1001=-1/1 uid 1000 1001 0 1001
+uid 1000=0/0 uid 1000 1000 0 1000
+reuid 1000, 0=0/0 uid 1000 0 0 0
+reuid 1000, 1000=0/0 uid 1000 1000 1000 1000
+uid 0=-1/1 uid 1000 1000 1000 1000" --fake-id "$ALPINE" /tmp/ci_fakesetid
+    rm -f "$ALPINE/tmp/ci_fakesetid"; fx_rm build/tests/arm64emu/chroot/fixtures/fakesetid.bin
     # The fake credential set is shared by every thread, so a setter has to
     # change it as one step and a reader read it as one (the task lock,
     # sys_proc.c): readers must never see a triple no setter wrote, and a
@@ -639,11 +778,13 @@ done" $eng --fake-id / build/tests/arm64emu/chroot/fixtures/credrace.bin
         --fake-id "$ALPINE" /bin/sh -c \
         'deluser ci_u 2>/dev/null; adduser -D -u 1234 -g CI -s /bin/sh -H ci_u >/dev/null 2>&1; grep "^ci_u:" /etc/passwd; deluser ci_u 2>/dev/null'
 fi
+fi
 
 # ---- -F/--file-backed: the program and its interpreter mapped from their files
 # (self-checking: the copy and the mapping must be indistinguishable but for
 # where the pages come from, which /proc/self/maps then tells like a kernel's).
 # A second run must still see the file's data: the mapping is private. ----
+if want file-backed; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_fb() {   # check_fb <label> <expected> <args...>
         local label="$1" expect="$2"; shift 2
@@ -663,12 +804,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     # A dynamic program: its interpreter is loaded the same way.
     check_fb "dynamic program + interpreter" "ok" -F "$ALPINE" /bin/busybox sh -c 'echo ok'
 fi
+fi
 
 # ---- name_to_handle_at(2) and the calls past the advertised 6.1 (self-checking:
 # a host kernel hands out a real handle). EOPNOTSUPP after the kernel's own
 # checks, ENOSYS for a newer call -- and no "unimplemented syscall" line on
 # stderr about either (the emulator's other notices, such as the one an
 # inherited seccomp filter earns, may be there). ----
+if want handleat; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/handleat.bin tests/arm64emu/chroot/fixtures/handleat.c 2>/dev/null &&
         cp build/tests/arm64emu/chroot/fixtures/handleat.bin "$ALPINE/tmp/ci_handleat" && {
@@ -686,12 +829,14 @@ setxattrat=ENOSYS"
     rm -f "$ALPINE/tmp/ci_handleat"
     fx_rm build/tests/arm64emu/chroot/fixtures/handleat.bin build/tests/arm64emu/chroot/fixtures/handleat.err
 fi
+fi
 
 # ---- the emulator's own notices and the guest's fd 2 (self-checking: a kernel
 # has no notices). A guest descriptor is the host's, so a notice goes to the
 # session's stderr only while the guest's fd 2 still names it: never into a
 # file the guest opened at fd 2 of a session started without one, nor into one
 # it dup2'd there -- and again once the saved stderr is put back. ----
+if want noticefd; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     "$AGCC" -O1 -static -o build/tests/arm64emu/chroot/fixtures/noticefd.bin tests/arm64emu/chroot/fixtures/noticefd.c 2>/dev/null &&
         cp build/tests/arm64emu/chroot/fixtures/noticefd.bin "$ALPINE/tmp/ci_noticefd" && {
@@ -702,7 +847,20 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         got_c=$("$EMU" chroot "$ALPINE" /tmp/ci_noticefd moved /tmp/ci_noticefd.f 2>"$nerr")
         err_c=$(cat "$nerr")
         case "$err_c" in *"syscall 244 "*) ok_c=0 ;; *"unimplemented syscall 245 "*) ok_c=1 ;; *) ok_c=0 ;; esac
-        if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "fd=2 size=0" ] &&
+        # A libc that opens /dev/null at a standard descriptor that is closed,
+        # before main, does it for the emulator too, and the file lands above
+        # it: Bionic does on Android 14 and 15, not on Android 8. Asked of a
+        # host program, which has the emulator's libc; with no host compiler,
+        # Android's is taken to.
+        want_b="fd=2 size=0"
+        if [ -n "$HCC" ] && printf '#include <fcntl.h>\nint main(void) { return fcntl(2, F_GETFD) < 0; }\n' |
+               "$HCC" -x c -o build/tests/arm64emu/chroot/stdnull_probe.bin - 2>/dev/null; then
+            build/tests/arm64emu/chroot/stdnull_probe.bin 2>&- && want_b="fd=3 size=0"
+            rm -f build/tests/arm64emu/chroot/stdnull_probe.bin
+        elif [ -n "${ANDROID_ROOT:-}" ]; then
+            want_b="fd=3 size=0"
+        fi
+        if [ "$rc_a" = 0 ] && [ "$ok_a" = 1 ] && [ "$got_b" = "$want_b" ] &&
            [ "$got_c" = "size=0" ] && [ "$ok_c" = 1 ]; then
             pass=$((pass+1)); echo "PASS noticefd: notices on the session's stderr, never in the guest's fd 2"
         else
@@ -712,6 +870,7 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     rm -f "$ALPINE/tmp/ci_noticefd" "$ALPINE/tmp/ci_noticefd.f"
     fx_rm build/tests/arm64emu/chroot/fixtures/noticefd.bin build/tests/arm64emu/chroot/fixtures/noticefd.err
 fi
+fi
 
 # ---- abstract AF_UNIX socket isolation (self-checking; qemu has no rootfs, so
 # it can't model per-rootfs abstract-namespace tagging). By default a guest's
@@ -719,6 +878,7 @@ fi
 # leaves it raw. The probe reads host /proc/net/unix in-process (no race). ----
 # The probe reads the host's /proc/net/unix itself, so a host that denies it
 # (Android) makes every answer empty -- nothing to do with the tagging.
+if want absns; then
 if [ -x "$ALPINE/bin/busybox" ] && head -c1 /proc/net/unix >/dev/null 2>&1 && \
    "$AGCC" -O2 -static -o build/tests/arm64emu/chroot/fixtures/absprobe.bin tests/arm64emu/chroot/fixtures/absprobe.c 2>/dev/null && \
    cp build/tests/arm64emu/chroot/fixtures/absprobe.bin "$ALPINE/tmp/ci_absprobe"; then
@@ -734,11 +894,13 @@ long=ENAMETOOLONG" "$ALPINE" /tmp/ci_absprobe
 long=bound" --share-abstract-sockets "$ALPINE" /tmp/ci_absprobe
     rm -f "$ALPINE/tmp/ci_absprobe"; fx_rm build/tests/arm64emu/chroot/fixtures/absprobe.bin
 fi
+fi
 
 # ---- guest env inheritance (self-checking; qemu-user inherits the full host
 # env by design, so this cannot be differential). Only TERM/COLORTERM are passed
 # through from the host, PATH gets a guest-side default, HOME stays unset,
 # everything else is dropped; -E/--env adds and overrides any of it. ----
+if want env; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_env() {   # check_env <label> <expected> <got>
         if [ "$3" = "$2" ]; then pass=$((pass+1)); echo "PASS env: $1"
@@ -792,12 +954,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         "$("$EMU" chroot -E PATH=/usr/bin:/bin "$ALPINE" /bin/busybox sh -c \
            'tr "\0" "\n" < /proc/self/environ | grep -c "^PATH="' 2>/dev/null)"
 fi
+fi
 
 # ---- --bind mounts (self-checking; qemu has no bind-mount concept). Exercises
 # forward mapping, symlink containment inside a bind, reverse mapping (cwd),
 # dst canonicalization, longest-prefix nesting, :ro enforcement, the synthesized
 # /proc/mounts row, and getdents visibility of the (virtual) mount point in its
 # parent directory listing. ----
+if want bind; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_bind() {   # check_bind <label> <expected> <emu args...>
         local label="$1" expect="$2"; shift 2
@@ -840,12 +1004,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     check_bind "overlay dir no dup"     "1"         --bind "$BSRC:/etc" "$ALPINE" /bin/busybox sh -c 'ls / | grep -c "^etc$"'
     rm -rf "$BSRC" "$BSRC2"
 fi
+fi
 
 # ---- a guest path whose BOUND host spelling will not fit. The bind applies
 # (the guest path is under its mount point), so the answer has to be
 # ENAMETOOLONG; reading the failed join as "no bind here" resolved the same
 # guest path under the rootfs and answered out of a different tree. Self-
 # checking: qemu has no bind-mount concept. ----
+if want fixture/bindlong; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/bindlong.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bindlong.bin \
         tests/arm64emu/chroot/fixtures/bindlong.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -871,6 +1037,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/bindlong.bin ]; then
 else
     skip_build "fixtures/bindlong"
 fi
+fi
 
 # ---- /dev node listing + --no-dev / --no-proc (self-checking; qemu has no
 # passthrough or synthesis concept). The passthrough /dev nodes now show up in
@@ -878,6 +1045,7 @@ fi
 # built-in, leaving only the rootfs (or an explicit --bind). Uses the Alpine
 # rootfs, which ships a /dev directory (with a placeholder `null`) and an empty
 # /proc, both listable. ----
+if want devproc; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_devproc() {   # check_devproc <label> <expected> <emu args...>
         local label="$1" expect="$2"; shift 2
@@ -907,10 +1075,12 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     check_devproc "no-proc bind /proc"  "Linux" --no-proc --bind /proc:/proc "$ALPINE" /bin/busybox sh -c 'head -c5 /proc/version'
     else skip=$((skip+1)); echo "SKIP devproc: no-proc bind /proc (host denies /proc/version)"; fi
 fi
+fi
 
 # ---- -w/--work-dir initial working directory (self-checking; qemu-user has no
 # equivalent). Exercises absolute/relative guest paths, the long form, combining
 # with --bind, and the fatal-on-invalid-path behavior. ----
+if want workdir; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_wd() {   # check_wd <label> <expected> <emu args...>
         local label="$1" expect="$2"; shift 2
@@ -942,12 +1112,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         fail=$((fail+1)); echo "FAIL workdir: non-directory is fatal (rc=$rc)"
     fi
 fi
+fi
 
 # ---- guest /proc process view (self-checking; qemu also mis-reports these) ----
 # Each guest process is a separate host process (guest PID == host PID); the
 # shared PID registry lets ps/top see guest command lines and hides non-guest
 # host processes. pid 1 is host init here (the emulator runs with a large PID),
 # so it is a stable "definitely not a guest" probe.
+if want procview; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_procview() {   # check_procview <label> <expected> <args...>
         local label="$1" expect="$2"; shift 2
@@ -1008,6 +1180,7 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         'tr "\0" "\n" < /proc/self/environ | grep "^GUESTMARK="'
     unset HOSTLEAKMARK
 fi
+fi
 
 # ---- diskless shared-proc cross-invocation (broker backing) ----
 # --shared-proc backs the guest-PID registry with a per-rootfs broker (a memfd
@@ -1017,6 +1190,7 @@ fi
 # guest PID (== host PID) to a rootfs file and waits; session B must then read
 # that PID's guest cmdline from its own synthesized /proc -- which only works if
 # the registry is shared across the two invocations.
+if want shared-proc:broker; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     rm -f "$ALPINE/tmp/apid"
     timeout -k 5 60 "$EMU" chroot --shared-proc "$ALPINE" /bin/busybox sh -c \
@@ -1038,6 +1212,7 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     kill "$sp_bg" 2>/dev/null; wait "$sp_bg" 2>/dev/null
     rm -f "$ALPINE/tmp/apid"
 fi
+fi
 
 # ---- shared-proc: the named-file registry tier (ARM64EMU_PROCTAB_FORCE_FILE) ----
 # The diskless broker above is what every ordinary host uses, so the named-file
@@ -1058,6 +1233,7 @@ pt_registry() {   # the registry file this host's shared_dir() picked, if any
     done
     return 1
 }
+if want shared-proc:file; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     for d in $PTDIRS; do
         [ -n "$d" ] && rm -f "$d"/arm64emu-proctab.v*."$(id -u)".* 2>/dev/null
@@ -1105,12 +1281,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         [ -n "$d" ] && rm -f "$d"/arm64emu-proctab.v*."$(id -u)".* 2>/dev/null
     done
 fi
+fi
 
 # ---- runtime bind mounts (guest mount --bind / umount, self-checking) ----
 # Emulator-only (qemu-aarch64 performs *real* mounts, so it can't be the oracle).
 # The bind table is process-shared, so a bind established by the `mount` child is
 # visible to the parent shell — the whole point of the shared table. Gated on
 # --fake-id (mount needs CAP_SYS_ADMIN); an unprivileged mount must fail EPERM.
+if want mount; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     check_mount() {   # check_mount <label> <expected> <script>
         local label="$1" expect="$2" script="$3" got
@@ -1142,6 +1320,7 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     if [ "$got" = "eperm" ]; then pass=$((pass+1)); echo "PASS mount: unprivileged EPERM"
     else fail=$((fail+1)); echo "FAIL mount: unprivileged EPERM (got '$got')"; fi
 fi
+fi
 
 # ---- bind-table readers against slot reuse. umount frees a slot and the next
 # mount is handed the same one, rewriting both of its paths in place, so a
@@ -1152,6 +1331,7 @@ fi
 # after the match, which is the window. Self-checking (qemu performs real
 # mounts) and a timing race, so the loop is sized to catch it: without the
 # per-slot seqlock it trips several times in every run. ----
+if want fixture/bindrace; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bindrace.bin \
             tests/arm64emu/chroot/fixtures/bindrace.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -1168,11 +1348,13 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/bindrace"
     fi
 fi
+fi
 
 # ---- guest chroot(2) re-root (self-checking; qemu performs a real chroot and
 # cannot be the oracle). The fixture builds a target subtree in the writable
 # alpine rootfs, chroots in, and checks containment; the end-to-end case runs the
 # `chroot` command with busybox reached through bind mounts. Gated on --fake-id. ----
+if want chroot; then
 if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/chroot_probe.bin \
             tests/arm64emu/chroot/fixtures/chroot_probe.c 2>/dev/null &&
@@ -1201,10 +1383,12 @@ if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
     else fail=$((fail+1)); echo "FAIL chroot: command + bind compose (got '$got')"; fi
     rm -rf "$ALPINE/nr"
 fi
+fi
 
 # ---- cross-session /proc view (--shared-proc): a guest in one emulator invocation
 # is visible to an independent invocation of the same rootfs, and is NOT visible
 # without the flag. Two separate emulator processes, orchestrated from the host. ----
+if want xsession; then
 if [ -x "$ALPINE/bin/busybox" ]; then
     "$EMU" chroot --shared-proc "$ALPINE" /bin/sleep 300 &   # session A: long-lived guest
     apid=$!
@@ -1236,9 +1420,11 @@ if [ -x "$ALPINE/bin/busybox" ]; then
         [ -n "$d" ] && rm -f "$d"/arm64emu-proctab.v*."$(id -u)".* 2>/dev/null
     done
 fi
+fi
 
 # ---- interactive job control (needs a PTY): an external command under bash must
 # run, not get Stopped by a stray SIGTTOU during tcsetpgrp setup. ----
+if want jobctl; then
 if [ -x "$ALPINE/bin/bash" ] && command -v expect >/dev/null; then
     jc=$(expect -c "
         set timeout 15
@@ -1256,6 +1442,7 @@ if [ -x "$ALPINE/bin/bash" ] && command -v expect >/dev/null; then
     if [ "$jc" = "RAN" ]; then pass=$((pass+1)); echo "PASS jobctl: external cmd under bash not stopped"
     else fail=$((fail+1)); echo "FAIL jobctl: external cmd under bash ($jc)"; fi
 fi
+fi
 
 # ---- seccomp-BPF over guest syscalls (src/arm64emu/chroot/sys_seccomp.c). Self-checking:
 # qemu-user has no guest seccomp at all, so it cannot be the oracle; the
@@ -1264,6 +1451,7 @@ fi
 # the call's first argument back, x86 leaves the syscall number -- and the
 # listener= and notif_sizes= rows are the ones a kernel with user notification
 # answers otherwise -- this one has none, like a kernel before 5.0). ----
+if want fixture/seccomp_probe; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/seccomp_probe.bin \
             tests/arm64emu/chroot/fixtures/seccomp_probe.c 2>/dev/null; then
@@ -1279,6 +1467,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/seccomp_probe"
     fi
 fi
+fi
 
 # ---- a guest signal caught on the way into a syscall (src/arm64emu/chroot/loop.c, the SVC
 # check; src/arm64emu/chroot/signal.c, the capture kick). glibc's setxid broadcast signals
@@ -1287,6 +1476,7 @@ fi
 # signal was queued behind a wait nothing could interrupt, and the process
 # wedged -- 3 runs of 3 in either engine. Self-checking: the point is that it
 # finishes. ----
+if want fixture/sigsvc; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigsvc.bin \
             tests/arm64emu/chroot/fixtures/sigsvc.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -1301,6 +1491,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/sigsvc"
     fi
 fi
+fi
 
 # ---- clone(2) flag validation (src/arm64emu/chroot/sys_proc.c clone_flags_valid): the
 # combinations a kernel refuses before it creates anything. Self-checking:
@@ -1308,6 +1499,7 @@ fi
 # thread shape and a small fork subset), so the block below is what a real
 # 6.x kernel prints for the same program; the namespace flags are faked here,
 # but the rules about combining them are validation and hold regardless. ----
+if want fixture/cloneflags; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/cloneflags.bin \
             tests/arm64emu/chroot/fixtures/cloneflags.c 2>/dev/null; then
@@ -1326,6 +1518,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/cloneflags"
     fi
 fi
+fi
 
 # ---- the seccomp chain under concurrent installers (src/arm64emu/chroot/sys_seccomp.c): eight
 # threads pushing onto one chain must leave every filter on it, a filter one
@@ -1334,6 +1527,7 @@ fi
 # Self-checking for the same reason as seccomp_probe; every install passes
 # TSYNC so a real kernel prints the same block. Catches the unlocked push
 # (7 of 8 runs short by one or two filters), so it runs in both engines. ----
+if want fixture/seccomp_threads; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/seccomp_threads.bin \
             tests/arm64emu/chroot/fixtures/seccomp_threads.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -1352,6 +1546,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/seccomp_threads"
     fi
 fi
+fi
 
 # ---- /proc/<pid>/status lines that describe the guest, not the emulator
 # (src/arm64emu/chroot/sys_procfs.c put_status). Self-checking: qemu-user has neither guest
@@ -1360,6 +1555,7 @@ fi
 # program -- byte for byte, except x86lines, where the oracle has to be an
 # aarch64 kernel: an x86 one adds two x86_* arch-hook lines that do not exist
 # there, and passing them through tells the guest what the host CPU is. ----
+if want fixture/status_probe; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/status_probe.bin \
             tests/arm64emu/chroot/fixtures/status_probe.c 2>/dev/null; then
@@ -1375,11 +1571,13 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/status_probe"
     fi
 fi
+fi
 
 # ---- SigBlk of another task's /proc status is that task's whole guest mask
 # (src/arm64emu/chroot/proctab.c, "blocked sets"). Self-checking: qemu-user answers with
 # the host's line, which holds out the signals the emulator reserves. The
 # block is a kernel's own answer, byte for byte. ----
+if want fixture/sigblk_other; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigblk_other.bin \
             tests/arm64emu/chroot/fixtures/sigblk_other.c -lpthread 2>/dev/null; then
@@ -1398,6 +1596,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/sigblk_other"
     fi
 fi
+fi
 
 # ---- A guest's queued si_code from the band the emulator's own marks and
 # carriers use comes back as it was queued, and is not taken for one of them
@@ -1405,6 +1604,7 @@ fi
 # sent its probe with a code of the SIGSTOP carrier's range, and the emulator
 # under it stopped. Self-checking: a kernel's own answer, byte for byte
 # (checked natively). ----
+if want fixture/sigcode_band; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigcode_band.bin \
             tests/arm64emu/chroot/fixtures/sigcode_band.c 2>/dev/null; then
@@ -1420,6 +1620,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/sigcode_band"
     fi
 fi
+fi
 
 # ---- the resource limits that bound an address space (RLIMIT_AS/DATA/STACK).
 # Self-checking, and it has to be: qemu-user makes setrlimit of these three a
@@ -1431,6 +1632,7 @@ fi
 # that the cap is enforced against the *guest's* address space, that going over
 # it is an ENOMEM rather than a dead emulator, and that the table survives fork
 # and execve. ----
+if want fixture/rlimits; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/rlimits.bin \
             tests/arm64emu/chroot/fixtures/rlimits.c 2>/dev/null; then
@@ -1445,6 +1647,7 @@ if [ -n "$AGCC" ]; then
     else
         skip_build "fixtures/rlimits"
     fi
+fi
 fi
 
 # ---- address-space residue: what a guest costs the EMULATOR per mapping.
@@ -1502,6 +1705,7 @@ vachurn_pair() {   # vachurn_pair [threads] -> "<lo> <hi>"
     fi
     echo "$lo $hi"
 }
+if want fixture/vachurn; then
 if [ -n "$AGCC" ] && [ -n "$HCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/vachurn.bin \
             tests/arm64emu/chroot/fixtures/vachurn.c $ARM64EMU_TESTLIBS 2>/dev/null &&
@@ -1580,6 +1784,7 @@ EOF
         skip_build "fixtures/vachurn"
     fi
 fi
+fi
 
 # ---- fork safety of the emulator's own mutexes: a guest that forks in a loop
 # while sibling threads keep nl_lock, as_lock and pf_lock hot. Catches a missing
@@ -1589,6 +1794,7 @@ fi
 # reaches the boundary where a guest alarm could fire, so `timeout -k 5` is the
 # backstop that turns them into a failure -- checked by breaking each invariant
 # in turn: order inverted 15 s at 0.2 s CPU, mem triple removed 3/3 hangs. ----
+if want fixture/forklock; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/forklock.bin \
             tests/arm64emu/chroot/fixtures/forklock.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -1607,6 +1813,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/forklock"
     fi
 fi
+fi
 
 # ---- loads whose destination is also their writeback base (rd == rn).
 # Engine-against-engine, never against the oracle: the architecture calls this
@@ -1618,6 +1825,7 @@ fi
 # qemu and this emulator let the writeback win. Both are legal. What is worth
 # holding is that the decoder, the decoded-instruction cache and the code
 # generator never disagree with each other about an odd encoding. ----
+if want fixture/cu_writeback; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O1 -o build/tests/arm64emu/chroot/fixtures/cu_writeback.bin \
             tests/arm64emu/chroot/fixtures/cu_writeback.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -1637,6 +1845,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/cu_writeback"
     fi
 fi
+fi
 
 # ---- instruction accounting across the NaN gate. The gated FP classes are
 # self-counting (out of ninsns, the fast path bumps icount inline) precisely so
@@ -1651,6 +1860,7 @@ fi
 # report the same icount for both. Per engine, not engine against engine — how
 # an engine counts the block that ends the program is a constant offset, and
 # not what this is about. ----
+if want fixture/icount_gate; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -nostdlib -static -o build/tests/arm64emu/chroot/fixtures/icount_plain.bin \
             tests/arm64emu/chroot/fixtures/icount_gate.S 2>/dev/null &&
@@ -1679,6 +1889,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/icount_gate"
     fi
 fi
+fi
 
 # ---- the step diagnostics: --max-insn, --reg-trace, ARM64EMU_PROF/RING/TPC/
 # COV (lib/arm64 cpu.c; loop.c here). Self-checking -- nothing an oracle could
@@ -1690,6 +1901,7 @@ fi
 # blocks would run past it unseen -- and ends the process as SIGKILL does;
 # the per-instruction facilities force the interpreter. (Under the --jit
 # suites the wrapper's --jit wins over the engine flags given here.) ----
+if want stepdiag; then
 if [ -n "$AGCC" ]; then
     SD=build/tests/arm64emu/chroot/fixtures/stepdiag.bin
     SDMT=build/tests/arm64emu/chroot/fixtures/stepdiag_mt.bin
@@ -1817,6 +2029,7 @@ child 0" ] && [ "$heads" = 3 ] && [ "$tops" = 3 ] && [ "$pids" = 2 ] ||
         skip_build "fixtures/stepdiag"
     fi
 fi
+fi
 
 # ---- the SP-alignment check (lib/arm64/sysreg.c sets SCTLR_EL1.SA0 as Linux
 # does; decode.c sp_align_ok, pdrun.c pd_sp_misaligned, the JIT backends'
@@ -1826,6 +2039,7 @@ fi
 # and an aligned SP at an unaligned address are not. Self-checking: qemu-user
 # never checks SP alignment, so the block below is what the kernel's el0_sp
 # gives. Each case faults twice, from code already run aligned 200 times. ----
+if want spalign; then
 if [ -n "$AGCC" ]; then
     SPA=build/tests/arm64emu/chroot/fixtures/spalign.bin
     if "$AGCC" -static -O2 -o "$SPA" tests/arm64emu/chroot/fixtures/spalign.c 2>/dev/null; then
@@ -1848,6 +2062,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/spalign"
     fi
 fi
+fi
 
 # ---- what a fault leaves in the signal frame (src/arm64emu/chroot/loop.c
 # fault_note_abort / fault_note, signal.c deliver_to_handler): the thread's
@@ -1857,6 +2072,7 @@ fi
 # an execve; si_addr untagged unless SA_EXPOSE_TAGBITS. Self-checking:
 # qemu-user writes no esr_context, so the block below is what a 6.8 kernel
 # gave this program (qemu-system, neoverse-n2). ----
+if want faultctx; then
 if [ -n "$AGCC" ]; then
     FCX=build/tests/arm64emu/chroot/fixtures/faultctx.bin
     if "$AGCC" -static -O2 -o "$FCX" tests/arm64emu/chroot/fixtures/faultctx.c -lpthread 2>/dev/null; then
@@ -1904,6 +2120,7 @@ FCXEOF
         skip_build "fixtures/faultctx"
     fi
 fi
+fi
 
 # ---- the alignment a misaligned exclusive, ordered or atomic access faults
 # on (lib/arm64/decode.c access_aligned; the JIT's one-CPU IRO_ALIGN is boot
@@ -1919,6 +2136,7 @@ fi
 # alignment, which its own source calls out of spec, where the
 # architecture's AArch64.ExclusiveMonitorsPass checks the alignment first.
 # The two whose monitor does (stxrh m, stxp m) fault there as here. ----
+if want atomalign; then
 if [ -n "$AGCC" ]; then
     AAL=build/tests/arm64emu/chroot/fixtures/atomalign.bin
     if "$AGCC" -static -O2 -o "$AAL" tests/arm64emu/chroot/fixtures/atomalign.c 2>/dev/null; then
@@ -1991,6 +2209,7 @@ AALEOF
         skip_build "fixtures/atomalign"
     fi
 fi
+fi
 
 # ---- the signal frame as the kernel builds it and takes it back
 # (src/arm64emu/chroot/signal.c deliver_to_handler / sig_return): 4688 bytes
@@ -2003,6 +2222,7 @@ fi
 # written a SIGSEGV of the kernel's own, fatal for a SIGSEGV. Self-checking:
 # qemu-user builds its frames and refuses them its own way, so the block
 # below is what a 6.8 kernel gave this program (qemu-system, neoverse-n1). ----
+if want sigframe; then
 if [ -n "$AGCC" ]; then
     SFR=build/tests/arm64emu/chroot/fixtures/sigframe.bin
     if "$AGCC" -static -O2 -o "$SFR" tests/arm64emu/chroot/fixtures/sigframe.c 2>/dev/null; then
@@ -2066,6 +2286,7 @@ SFREOF
         skip_build "fixtures/sigframe"
     fi
 fi
+fi
 
 # ---- the fault status a kernel's page tables give a fault, in the frame's
 # esr_context (src/arm64emu/chroot/mem.c fault_status): the level the walk
@@ -2074,6 +2295,7 @@ fi
 # it has been faulted in, and SEGV_ACCERR wherever there is a mapping.
 # Self-checking: qemu-user keeps no esr_context; the block is what a 6.8
 # kernel gave this program (qemu-system, neoverse-n1). ----
+if want faultlevel; then
 if [ -n "$AGCC" ]; then
     FLV=build/tests/arm64emu/chroot/fixtures/faultlevel.bin
     if "$AGCC" -static -O2 -o "$FLV" tests/arm64emu/chroot/fixtures/faultlevel.c 2>/dev/null; then
@@ -2112,6 +2334,7 @@ FLVEOF
         skip_build "fixtures/faultlevel"
     fi
 fi
+fi
 
 # ---- the sandbox-helper stack: tmpfs mounts, a faked user namespace's id maps
 # (written by the process itself AND, the usual arrangement, by its parent), a
@@ -2125,6 +2348,7 @@ fi
 # before the process has unshared anything, where an unprivileged parent may
 # map its own euid into a child's namespace for real. Gated on --fake-id, like
 # the mount and chroot emulation itself. ----
+if want sandbox; then
 if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sandbox_probe.bin \
             tests/arm64emu/chroot/fixtures/sandbox_probe.c 2>/dev/null &&
@@ -2148,6 +2372,7 @@ if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
         skip_build "fixtures/sandbox_probe"
     fi
 fi
+fi
 
 # ---- registration order around a faked user namespace. Its maps live in the
 # shared PID registry (a parent writes its child's), so the child unsharing, the
@@ -2157,6 +2382,7 @@ fi
 # an AppArmor userns restriction -- grants a namespace holding no capability.
 # Timing races, so the fixture loops; with either ordering guard removed both
 # the nested case and the parent-writes-child case trip inside one round. ----
+if want fixture/userns_race; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/userns_race.bin \
             tests/arm64emu/chroot/fixtures/userns_race.c 2>/dev/null; then
@@ -2171,6 +2397,7 @@ if [ -n "$AGCC" ]; then
     else
         skip_build "fixtures/userns_race"
     fi
+fi
 fi
 
 # ---- execve from a thread group with more than one thread (de_thread).
@@ -2187,6 +2414,7 @@ fi
 # the new image report its inherited mask: that wait is served inside the
 # emulator rather than by a host syscall, so the kick alone does not end it, and
 # the temporary mask it holds has no delivery frame to put it back. ----
+if want fixture/mtexec; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mtexec.bin \
             tests/arm64emu/chroot/fixtures/mtexec.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -2202,6 +2430,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/mtexec"
     fi
 fi
+fi
 
 # ---- a group leader that has exited: what the rest of the group sees, and what
 # execve does about it. Self-checking, because qemu is not an oracle here -- it
@@ -2211,6 +2440,7 @@ fi
 # found in this area was a timing race: the exec'ing thread leaving before the
 # revived main thread was counted back in, and the reload resetting the thread
 # count to one. ----
+if want fixture/mainexit; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mainexit.bin \
             tests/arm64emu/chroot/fixtures/mainexit.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -2226,6 +2456,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/mainexit"
     fi
 fi
+fi
 
 # ---- memfd_create: unlinked-file fallback tier ----
 # The C loop above ran the memfd tests against the host's real memfd_create.
@@ -2239,6 +2470,8 @@ fi
 # above): the emulator answers 6.x on every tier, so only an oracle that does
 # not makes the comparison meaningless.
 for base in memfd_seals memfd_ro_share mfdsync mmap_eof; do
+    want "c/${base}:memfd-tier" || continue
+    again "c/${base}"
     MBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
     [ -x "$MBIN" ] || continue
     case "$base" in memfd_seals|memfd_ro_share)
@@ -2267,6 +2500,7 @@ done
 # used to lose the seals after ten idle seconds, and abort on the respawn.
 # Self-checking against what a real kernel prints; the sleep is the point,
 # so one engine. ----
+if want fixture/memfd_idle; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/memfd_idle.bin \
             tests/arm64emu/chroot/fixtures/memfd_idle.c 2>/dev/null; then
@@ -2281,6 +2515,7 @@ if [ -n "$AGCC" ]; then
     else
         skip_build "fixtures/memfd_idle"
     fi
+fi
 fi
 
 # ---- and the tier a pre-6.x host kernel puts the NATIVE memfd path on ----
@@ -2298,6 +2533,8 @@ fi
 # every guest memfd is the file tier's already -- it selects nothing and the row
 # repeats the C loop's. Harmless, and one row fewer to explain than a skip.
 for base in memfd_seals memfd_ro_share; do
+    want "c/${base}:old-seal-mmap" || continue
+    again "c/${base}"
     MSBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
     if [ "$MEMFD_SEAL_ORACLE" = refuse ]; then
         skip=$((skip+1))
@@ -2318,12 +2555,93 @@ for base in memfd_seals memfd_ro_share; do
 done
 NEEDS_ORACLE=
 
+# ---- and the tier a host kernel before 5.1 puts it on: no F_SEAL_FUTURE_WRITE --
+# Such a kernel refuses the seal EINVAL (a Galaxy S7's 3.18, a Pixel 5's
+# 4.19), and the emulator keeps it for its kernel memfds itself, in the
+# registry's shared table (sys_misc.c, proctab.c) -- where it used to make
+# every sealable memfd the file tier's, whose registry ran out at the 256th.
+# ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD serves the seal so on a host that has
+# it, and these rows are the check that the guest cannot tell; the fixtures'
+# (old-future-write tier) rows are the seal as other processes see it. Gated
+# on the oracle's vintage as the C loop's own rows are.
+for base in memfd_seals memfd_ro_share mfdsync; do
+    want "c/${base}:old-future-write" || continue
+    again "c/${base}"
+    FWBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    case "$base" in memfd_seals|memfd_ro_share)
+        if [ "$MEMFD_SEAL_ORACLE" = refuse ]; then
+            skip=$((skip+1))
+            echo "SKIP c/${base}(old-future-write tier) (the oracle's kernel refuses a read-only shared map of a write-sealed memfd)"
+            continue
+        fi ;;
+    esac
+    [ -x "$FWBIN" ] && rec_have "$FWBIN" || continue
+    NEEDS_ORACLE=$(grep -m1 -o 'NEEDS-ORACLE:[^*]*' "tests/arm64emu/chroot/c/${base}.c" 2>/dev/null |
+                   sed 's/^NEEDS-ORACLE: *//')
+    out_q=$(oracle_run "$FWBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1 timeout -k 5 60 "$EMU" chroot / "$FWBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(old-future-write tier)"
+    else
+        diff_verdict "c/${base}(old-future-write tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$FWBIN"
+    fi
+done
+NEEDS_ORACLE=
+
+# ---- a signalfd that keeps 16 bits of si_code: short-code tier ----
+# A kernel before 4.16 hands a signalfd reader (short)si_code, and the marks
+# the emulator puts on a guest's queued siginfo lie past sixteen bits: a
+# guest's own sigqueue read back with a code of 511. Made whole again from what
+# is left (signal.c, sig_sfd_code); ARM64EMU_SIGNALFD_FORCE_CODE16 cuts the code
+# as such a kernel does, and sigqwide's signalfd lines must still be the
+# oracle's.
+for base in sigqwide; do
+    want "c/${base}:short-code" || continue
+    again "c/${base}"
+    SQBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$SQBIN" ] && rec_have "$SQBIN" || continue
+    out_q=$(oracle_run "$SQBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_SIGNALFD_FORCE_CODE16=1 timeout -k 5 60 "$EMU" chroot / "$SQBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(short-code tier)"
+    else
+        diff_verdict "c/${base}(short-code tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$SQBIN"
+    fi
+done
+
+# ---- a queued siginfo cut to its pid and uid: inbox tier ----
+# A kernel before 4.16 copies a siginfo out by the class of its code, and a
+# code a process queued itself that is not negative has none: the pid and the
+# uid arrive, and what lies past them -- a seccomp-dressed SIGSYS's syscall
+# and arch -- does not (a Galaxy S7's 3.18 read si_syscall 0). On such a host
+# the emulator sends one through the receiver's inbox (signal.c,
+# sig_probe_poscut); ARM64EMU_SIGQUEUE_FORCE_INBOX sends them that way on any
+# host, and sigsysqueue's and sigqwide's lines must still be the oracle's.
+for base in sigsysqueue sigqwide; do
+    want "c/${base}:inbox" || continue
+    again "c/${base}"
+    SQBIN="build/tests/arm64emu/chroot/c/${base}_static.bin"
+    [ -x "$SQBIN" ] && rec_have "$SQBIN" || continue
+    out_q=$(oracle_run "$SQBIN" 2>/dev/null); rc_q=$?
+    out_e=$(ARM64EMU_SIGQUEUE_FORCE_INBOX=1 timeout -k 5 60 "$EMU" chroot / "$SQBIN" 2>/dev/null); rc_e=$?
+    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+        pass=$((pass+1)); echo "PASS c/${base}(inbox tier)"
+    else
+        diff_verdict "c/${base}(inbox tier)" "$out_q" "$rc_q" \
+                     "$out_e" "$rc_e" "" "$SQBIN"
+    fi
+done
+
 # ---- grown file mappings: pipe-probe fallback tier ----
 # A page a file has since grown into is filled lazily, and whether the kernel
 # will hand it over is asked without faulting -- process_vm_readv normally,
 # a pipe write on a host too old to have it (< 3.2, e.g. Android 7's 3.1).
 # Re-run the mapping test with ARM64EMU_PAGEPROBE_FORCE_PIPE=1 so the fallback is
 # exercised on every host, not only on such a device.
+if want c/mmap_eof:pipe-probe; then
+again c/mmap_eof
 MEBIN="build/tests/arm64emu/chroot/c/mmap_eof_static.bin"
 if [ -x "$MEBIN" ] && ! rec_have "$MEBIN"; then
     skip=$((skip+1)); echo "SKIP c/mmap_eof(pipe-probe) (not in the test pack)"
@@ -2337,6 +2655,7 @@ elif [ -x "$MEBIN" ]; then
         diff <(echo "$out_q") <(echo "$out_e") | head -6 | sed 's/^/     /'
     fi
 fi
+fi
 
 # ---- exec and re-open through /proc/self/fd/N when N is a memfd, the way
 # apk-tools >= 3.0 runs its install triggers. Self-checking, not oracle-diffed:
@@ -2347,6 +2666,7 @@ fi
 # A replay host without memfd_create is served by the emulator's fallback
 # tier (sys_misc.c), so the fixture runs everywhere -- from the pack's binary
 # where there is no compiler to rebuild it.
+if want fixture/ownfdexec; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/ownfdexec.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/ownfdexec.bin \
         tests/arm64emu/chroot/fixtures/ownfdexec.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2369,8 +2689,8 @@ fi
 #                              memfd_create serves -- and that changes what the
 #                              two above are working on: the /proc link names a
 #                              backing file rather than "/memfd:...", so the
-#                              re-open fallback has to recognise it and build
-#                              its snapshot the same way, seals and all.
+#                              re-open fallback has to recognise it and make
+#                              its description of it the same way (sys_ofd.c).
 # --fake-id because the permission check takes a different branch for a faked
 # identity, and every fallback has to be right in both.
 if [ -x build/tests/arm64emu/chroot/fixtures/ownfdexec.bin ]; then
@@ -2406,11 +2726,13 @@ if [ -x build/tests/arm64emu/chroot/fixtures/ownfdexec.bin ]; then
 else
     skip_build "fixtures/ownfdexec"
 fi
+fi
 
 # ---- guest pointers a socket call cannot write to. Self-checking: qemu-user
 # leaks the descriptors of a refused socketpair exactly as this used to, so it
 # cannot be the oracle for that row; the block below is what a real kernel
 # prints for this program, natively. ----
+if want fixture/netfault; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/netfault.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/netfault.bin \
         tests/arm64emu/chroot/fixtures/netfault.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2427,6 +2749,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/netfault.bin ]; then
 else
     skip_build "fixtures/netfault"
 fi
+fi
 
 # ---- signal dispositions under CLONE_VM threads: a host disposition is
 # process-wide (so a sibling's blocked SIGTERM must survive this thread
@@ -2436,6 +2759,7 @@ fi
 # program prints natively -- qemu is not consulted. Pre-fix the first row killed
 # the process (rc 143, no output at all) 3 runs of 3 and the second reported
 # torn1/torn2 5 runs of 5. ----
+if want fixture/sigdisp; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/sigdisp.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigdisp.bin \
         tests/arm64emu/chroot/fixtures/sigdisp.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2455,6 +2779,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/sigdisp.bin ]; then
 else
     skip_build "fixtures/sigdisp"
 fi
+fi
 
 # ---- rt_sigaction(2) with one good pointer and one bad one, and what becomes
 # of SIGKILL/SIGSTOP in a new action's mask. Self-checking: qemu-user locks both
@@ -2465,6 +2790,7 @@ fi
 # what a real kernel prints for this program, natively. Pre-fix this emulator
 # printed oldact=written twice, disposition=unchanged, range-badact e=22 and
 # mask kill=1 stop=1. ----
+if want fixture/sigactorder; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/sigactorder.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigactorder.bin \
         tests/arm64emu/chroot/fixtures/sigactorder.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2481,6 +2807,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/sigactorder.bin ]; then
 else
     skip_build "fixtures/sigactorder"
 fi
+fi
 
 # ---- execve/execveat with a null or empty argv/envp. Linux counts a null
 # vector as an empty one and then gives the new image a single empty string as
@@ -2491,6 +2818,7 @@ fi
 # kernel prints for this program natively (statically linked, qemu agrees with
 # it too). Pre-fix the three null-vector cases answered execve-failed e=14 and
 # the empty-argv one handed the new image argc=0. ----
+if want fixture/execnullv; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/execnullv.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/execnullv.bin \
         tests/arm64emu/chroot/fixtures/execnullv.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2510,12 +2838,14 @@ if [ -x build/tests/arm64emu/chroot/fixtures/execnullv.bin ]; then
 else
     skip_build "fixtures/execnullv"
 fi
+fi
 
 # ---- a read/write count is a guest 64-bit value the emulator has to turn into
 # a host size_t and a bounce buffer. Self-checking: qemu-user validates the
 # whole [buf, buf+count) range before the call and answers EFAULT for every row
 # here, including the one a kernel completes; the block below is what a real
 # kernel prints for this program, natively. ----
+if want fixture/bigcount; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/bigcount.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bigcount.bin \
         tests/arm64emu/chroot/fixtures/bigcount.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2532,6 +2862,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/bigcount.bin ]; then
 else
     skip_build "fixtures/bigcount"
 fi
+fi
 
 # ---- the same guest 64-bit count on the paths that never build a bounce
 # buffer: sendfile/splice/copy_file_range hand it straight to the host, and
@@ -2540,6 +2871,7 @@ fi
 # bigcount above; two rows are yes/no because the number is the host's to pick
 # (a pipe's capacity) or the feature may be missing (copy_file_range before
 # 4.5, keyrings on Android). ----
+if want fixture/hugecount; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/hugecount.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/hugecount.bin \
         tests/arm64emu/chroot/fixtures/hugecount.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2558,6 +2890,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/hugecount.bin ]; then
 else
     skip_build "fixtures/hugecount"
 fi
+fi
 
 # ---- recvmmsg's timeout. A relative CLOCK_MONOTONIC span the kernel validates
 # before receiving anything, checks after every datagram, and writes the
@@ -2567,6 +2900,7 @@ fi
 # kernel itself never terminates (its manual page lists it under BUGS: a
 # recvmmsg blocking for a datagram blocks past the timeout forever) is
 # deliberately not reproduced and not tested -- the oracle would hang. ----
+if want fixture/recvmmsg_tmo; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/recvmmsg_tmo.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/recvmmsg_tmo.bin \
         tests/arm64emu/chroot/fixtures/recvmmsg_tmo.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2582,6 +2916,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/recvmmsg_tmo.bin ]; then
     fx_rm build/tests/arm64emu/chroot/fixtures/recvmmsg_tmo.bin
 else
     skip_build "fixtures/recvmmsg_tmo"
+fi
 fi
 
 # ---- vector I/O into memory the guest does not have. A kernel copies straight
@@ -2603,6 +2938,7 @@ fi
 # than one call can move is a short transfer -- where a flat 1 GiB ceiling here
 # used to make it EINVAL, on the same buffer a read(2) of the same fd moved
 # without complaint. ----
+if want fixture/iovroom; then
 if ! a64_emu_syscall_ok iov-fault; then
     skip=$((skip+1))
     echo "SKIP fixture: iovroom (the emulator's host cannot: iov-fault)"
@@ -2652,6 +2988,7 @@ else
     skip_build "fixtures/iovroom"
 fi
 fi
+fi
 
 # ---- how many iovec segments a vector call was given. readv/writev truncate
 # it to the kernel's own `unsigned nr_segs`, so 2^32 is zero segments and
@@ -2659,6 +2996,7 @@ fi
 # EMSGSIZE above UIO_MAXIOV. Self-checking: the block below is what a real
 # kernel prints for this program, natively, and qemu-user cannot be the oracle
 # -- it validates the full 64-bit count for readv too. ----
+if want fixture/iovcnt; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/iovcnt.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/iovcnt.bin \
         tests/arm64emu/chroot/fixtures/iovcnt.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2689,12 +3027,14 @@ still-queued 1 \'x\''
 else
     skip_build "fixtures/iovcnt"
 fi
+fi
 
 # ---- execve refuses an unloadable image with an errno, not by dying. Loading
 # happens in the emulator's own address space, so the old one is gone before the
 # new image is read; anything refused after that has no caller left. Self-
 # checking: under qemu the host's binfmt handler starts a fresh qemu on the
 # image, so qemu, not the kernel, is what fails to open a missing interpreter. ----
+if want fixture/execimg; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/execimg.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/execimg.bin \
         tests/arm64emu/chroot/fixtures/execimg.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -2711,6 +3051,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/execimg.bin ]; then
 else
     skip_build "fixtures/execimg"
 fi
+fi
 
 # ---- nothing under ANOTHER guest process's /proc may hand back the emulator's
 # own state. Self-checking: qemu has no guest PID registry, so it cannot be the
@@ -2720,6 +3061,7 @@ fi
 # against a child re-exec'ing itself, which is what drives the registry lookup
 # to come up dry. SECRET= marks the emulator's environment so a leak of it is
 # unmistakable in the diff. ----
+if want fixture/procfs_hostleak; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/procfs_hostleak.bin \
             tests/arm64emu/chroot/fixtures/procfs_hostleak.c 2>/dev/null; then
@@ -2736,6 +3078,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/procfs_hostleak"
     fi
 fi
+fi
 
 # ---- fcntl(2) command dispatch. Self-checking: qemu-user answers EINVAL for
 # commands this host kernel does implement, and the owner containment and guest
@@ -2744,6 +3087,7 @@ fi
 # command the kernel grows would then read or write through a guest VA as a host
 # address), the known pointer-taking ones must be translated (never EFAULT), and
 # F_SETOWN must not be able to name a host process (this shell's pid). ----
+if want fixture/fcntlcmd; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/fcntlcmd.bin \
             tests/arm64emu/chroot/fixtures/fcntlcmd.c 2>/dev/null; then
@@ -2759,12 +3103,14 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/fcntlcmd"
     fi
 fi
+fi
 
 # ---- the key-management family is absent unless --host-keyring asks for it.
 # Self-checking: the qemu oracle forwards all three to the host keyring, which
 # is the behaviour being removed. The passthrough row is skipped where the host
 # itself has no keyrings (a kernel without CONFIG_KEYS answers ENOSYS either
 # way, so it cannot tell the two tiers apart). ----
+if want fixture/keyring_gate; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/keyring_gate.bin \
             tests/arm64emu/chroot/fixtures/keyring_gate.c 2>/dev/null; then
@@ -2792,6 +3138,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/keyring_gate"
     fi
 fi
+fi
 
 # ---- descriptors the caller left open must not reach the guest. Guest fd IS
 # host fd, so an inherited one is a live handle onto a host file outside the
@@ -2799,6 +3146,7 @@ fi
 # Self-checking: qemu-user inherits them exactly as this did. Run twice with
 # fd 7 open on a file outside the rootfs: swept by default, kept under
 # --keep-fds, which is what that option is for. ----
+if want fixture/inheritfd; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/inheritfd.bin \
             tests/arm64emu/chroot/fixtures/inheritfd.c 2>/dev/null; then
@@ -2821,6 +3169,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/inheritfd"
     fi
 fi
+fi
 
 # ---- syscalls that take a host id the guest supplied. Self-checking:
 # qemu-user forwards every one of them raw, so it answers for the host process
@@ -2832,6 +3181,7 @@ fi
 # 0, as a kernel answers for a parent outside the caller's pid namespace,
 # from getppid, the status file's PPid line and the stat file alike (the
 # first rows). ----
+if want fixture/hostprobe; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/hostprobe.bin \
             tests/arm64emu/chroot/fixtures/hostprobe.c 2>/dev/null; then
@@ -2862,6 +3212,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/hostprobe"
     fi
 fi
+fi
 
 # ---- the synthesized /proc must fail closed. Self-checking: qemu-user has no
 # synthesized /proc, so it cannot be the oracle. ARM64EMU_PROCSYNTH_FORCE_FAIL is the
@@ -2871,6 +3222,7 @@ fi
 # tiers run: denied under the forced one, served under the normal one, and
 # SECRET in the emulator's environment makes a leak through either unmistakable.
 # The host-global views (version, uptime) pass through on purpose. ----
+if want fixture/procsynth_tier; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/procsynth_tier.bin \
             tests/arm64emu/chroot/fixtures/procsynth_tier.c 2>/dev/null; then
@@ -2920,6 +3272,7 @@ done"
         skip_build "fixtures/procsynth_tier"
     fi
 fi
+fi
 
 # ---- the optimistic resolver must answer exactly what the walk answers. It
 # skips the walk's per-component readlink on the assumption that no component is
@@ -2932,6 +3285,7 @@ fi
 # paths through a changed cwd, a symlink chain, a `..` that cancels a symlink
 # (which the fold must decline outright -- see tests/arm64emu/chroot/c/pathdotdot.c for what the
 # answer then has to be), a :ro bind, /proc and /dev. ----
+if want pathfast; then
 if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
     # The abort is detected from each step's STATUS, not from its output. Almost
     # every step here is a fork, so a divergence kills the child and leaves the
@@ -2976,6 +3330,7 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
         printf '%s\n' "$vout" | grep -A2 'PATHFAST divergence' | head -6 | sed 's/^/     /'
     fi
 fi
+fi
 
 # ---- the pinned parent directory must be closed on every path out of a
 # syscall. Containment names a target by a descriptor on its parent rather than
@@ -2986,6 +3341,7 @@ fi
 # where such a return hides; four of them (execve's shebang refusals) really did
 # leak, and this test reports 200 leaked descriptors with any one unpin removed.
 # Needs a rootfs and the :ro bind the fixture's read-only cases use. ----
+if want fixture/pinleak; then
 if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/pinleak.bin \
             tests/arm64emu/chroot/fixtures/pinleak.c 2>/dev/null; then
@@ -3004,6 +3360,7 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
         skip_build "fixtures/pinleak"
     fi
 fi
+fi
 
 # ---- the same descriptors, counted against the guest's own RLIMIT_NOFILE.
 # c/fdlimit ran against the default pin tier in the loop above; the row here is
@@ -3014,6 +3371,8 @@ fi
 # FIRST allocation and not its last -- asked of the last, this tier refused an
 # open while the guest still had a slot, which is exactly the bug the whole
 # fd_nofile_cap machinery exists to remove. ----
+if want c/fdlimit:loop-tier; then
+again c/fdlimit
 FDLBIN="build/tests/arm64emu/chroot/c/fdlimit_static.bin"
 if [ "$ORACLE_KIND" = recorded ]; then
     skip=$((skip+1)); echo "SKIP c/fdlimit(loop-tier) (same-host-only)"
@@ -3032,6 +3391,7 @@ elif [ -x "$FDLBIN" ]; then
 else
     skip_build "c/fdlimit(loop-tier)"
 fi
+fi
 
 # ---- rootfs containment against a path race. The emulator resolves a guest
 # path itself and then asks the host to resolve the result again; a guest thread
@@ -3047,6 +3407,7 @@ fi
 # pre-fix "resolve to a string, hand the string to the host" form, the fixture
 # reports thousands of escapes in three seconds, and /tmp/a64_race_mkdir appears
 # on the host. ----
+if want fixture/pathrace; then
 if [ -n "$AGCC" ] && [ -d "$ALPINE" ] && [ -w /tmp ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/pathrace.bin \
             tests/arm64emu/chroot/fixtures/pathrace.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -3095,6 +3456,7 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ] && [ -w /tmp ]; then
         skip_build "fixtures/pathrace"
     fi
 fi
+fi
 
 # ---- the id-taking syscalls (kill/tkill/tgkill/rt_sigqueueinfo, nice and the
 # scheduler family) must not reach a host process. Self-checking: qemu-user
@@ -3103,6 +3465,7 @@ fi
 # fixture's witness is this shell's pid: a live same-uid process outside the
 # guest. The second half proves the guest's own signalling still works,
 # including a real process-group delivery the child confirms. ----
+if want fixture/sigcontain; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigcontain.bin \
             tests/arm64emu/chroot/fixtures/sigcontain.c 2>/dev/null; then
@@ -3118,6 +3481,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/sigcontain"
     fi
 fi
+fi
 
 # ---- a :ro bind mount stays read-only for fd-based mutation too. Self-checking:
 # bind mounts are the emulator's own feature, so qemu is not an oracle. The
@@ -3126,6 +3490,7 @@ fi
 # host file behind the bind and change its metadata -- and neither do the two
 # that reach a file by descriptor while looking like something else,
 # fchownat(fd, "", AT_EMPTY_PATH) and the FS_IOC_SETFLAGS ioctl. ----
+if want bind:ro; then
 if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/robind.bin \
             tests/arm64emu/chroot/fixtures/robind.c 2>/dev/null &&
@@ -3172,6 +3537,7 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
         skip_build "fixtures/robind"
     fi
 fi
+fi
 
 # One self-checking fixture's verdict. A fixture whose expectations the HOST
 # cannot pose the question for -- a syscall or socket option its kernel is too
@@ -3197,6 +3563,7 @@ fixture_verdict() {   # fixture_verdict <label> <expected> <got>
 # ---- self-checking fixtures for syscalls qemu-user cannot model (it
 # returns ENOSYS for set/get_robust_list and mlock2) ----
 check_fixture() {   # check_fixture <name> <expected> ["VAR=VAL ..." <tier-label>]...
+    want "fixture/$1" || return 0
     local name="$1" expect="$2"; shift 2
     # What the EMULATOR's own process has to be able to do, as in the C loop:
     # a fixture whose emulation leans on a host syscall qemu-user gets wrong
@@ -3248,6 +3615,7 @@ check_fixture() {   # check_fixture <name> <expected> ["VAR=VAL ..." <tier-label
 # try-host-first names synthesized too, as the device has it; the fake-root rows
 # run the same relations through the guest's own credentials (a host root has
 # no fake identity to tell apart from its own, so they are for the rest). ----
+if want fixture/procsynth_stat; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/procsynth_stat.bin \
             tests/arm64emu/chroot/fixtures/procsynth_stat.c 2>/dev/null; then
@@ -3271,11 +3639,13 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/procsynth_stat"
     fi
 fi
+fi
 # ---- mount(2)'s arguments, imported in the kernel's order: type, source, the
 # options page (EFAULT only when none of it is readable, otherwise as far as it
 # goes), then the target, then privilege and the kind of mount. Self-checking:
 # qemu-user performs real mounts. Run as fake root for the mounts themselves,
 # and unprivileged for the order of EPERM against the argument errors. ----
+if want fixture/mountargs; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mountargs.bin \
             tests/arm64emu/chroot/fixtures/mountargs.c 2>/dev/null; then
@@ -3289,6 +3659,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/mountargs"
     fi
 fi
+fi
 
 # ---- the rootfs, held (src/arm64emu/chroot/path.c, "the rootfs, held"): the
 # one descriptor the emulator keeps in the guest's table for the session, at a
@@ -3297,6 +3668,7 @@ fi
 # under it and a thread resolving paths meanwhile, and asks /proc, fcntl and
 # close whether anything but its own is there; self-checking. Needs a real
 # rootfs: a run at "/" holds nothing. ----
+if want fixture/heldfd; then
 if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/heldfd.bin \
             tests/arm64emu/chroot/fixtures/heldfd.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -3326,6 +3698,7 @@ if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
         skip_build "fixtures/heldfd"
     fi
 fi
+fi
 
 # ---- ...and so is a bound socket's directory, for the binding's life: the
 # kernel keeps the address as spelled through it, and what the guest bound is
@@ -3341,6 +3714,7 @@ fi
 # names back as bound; of another, through the descriptor, the absolute one,
 # and the emulator's own spelling for the one whose directory's name does
 # not fit. ----
+if want fixture/bindheld; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/bindheld.bin \
             tests/arm64emu/chroot/fixtures/bindheld.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -3381,6 +3755,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/bindheld"
     fi
 fi
+fi
 
 # ---- ...and, held, the rootfs is reached the way a chroot(2)'d process
 # reaches its root: once the guest runs, the host path to it is walked no
@@ -3390,6 +3765,7 @@ fi
 # execve, unlink, rmdir) must still work. The absolute tier names the paths
 # whole, and is the control: there the first lookup is refused. Not
 # meaningful for root, whom no search permission stops. ----
+if want fixture/rootgate; then
 if [ -n "$AGCC" ] && [ "$(id -u)" != 0 ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/rootgate.bin \
             tests/arm64emu/chroot/fixtures/rootgate.c $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -3422,10 +3798,104 @@ if [ -n "$AGCC" ] && [ "$(id -u)" != 0 ]; then
         skip_build "fixtures/rootgate"
     fi
 fi
+fi
 
 # The root is no name: no trailing-slash rule for its O_CREAT (c/dotlast has
 # the rest of the family; qemu-user under a prefix cannot be asked this one).
-check_fixture rootcreat $'excl=17\nexcl2=17\ncreat=21\ncreat_write=21'
+# Under O_EXCL an older kernel (3.18 and 4.19, measured) says EISDIR of it, so
+# the host is asked which of the two it says.
+rc_x=17; a64_emu_syscall_ok root-excl-exists || rc_x=21
+check_fixture rootcreat $'excl='$rc_x$'\nexcl2='$rc_x$'\ncreat=21\ncreat_write=21'
+# A NULL one of two names has its EFAULT in its turn (c/nameorder has the rest;
+# qemu-user reads both names before it makes the call).
+check_fixture nullname $'rename to: there=14 missing=14 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22\nlink to: there=14 missing=2 nodir=2 notdir=20 badfd=9 filefd=20 empty=2 flags=22 from: there=14 nodir=14 null=14 flags=22'
+# The calls with two names, one of them or both under a :ro bind: the mount is
+# asked about last. Over both routes of the resolver.
+if want fixture/roorder; then
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/roorder.bin \
+            tests/arm64emu/chroot/fixtures/roorder.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/roorder.bin "$ALPINE/tmp/roorder.bin"; then
+        ROSRC="$ARM64EMU_TEST_ROOT/roorder_src"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roorder"; mkdir -p "$ROSRC" "$ALPINE/tmp/roorder"
+        echo content > "$ROSRC/f"
+        for pf in "" 1; do
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot --bind "$ROSRC:/ro:ro" "$ALPINE" \
+                  /tmp/roorder.bin /ro /tmp/roorder 2>/dev/null)
+            fixture_verdict "roorder${pf:+ (walk-tier)}" "rows=250 bad=0" "$got"
+        done
+        fixture_verdict "roorder: the :ro directory is as it was" "f content" \
+            "$(ls "$ROSRC") $(cat "$ROSRC/f")"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roorder" "$ALPINE/tmp/roorder.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/roorder.bin
+    else
+        skip_build "fixtures/roorder"
+    fi
+fi
+fi
+# The calls with one name, the name under a :ro bind or leading there: what
+# each says before it comes to the mount, which is asked about last, and what
+# it does not refuse at all (an O_CREAT open of a file that is there). The
+# fixture makes the tree itself, through a bind that may be written.
+if want fixture/roname; then
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/roname.bin \
+            tests/arm64emu/chroot/fixtures/roname.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/roname.bin "$ALPINE/tmp/roname.bin"; then
+        ROSRC="$ARM64EMU_TEST_ROOT/roname_src"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roname"; mkdir -p "$ROSRC" "$ALPINE/tmp/roname"
+        got=$("$EMU" chroot --bind "$ROSRC:/ro" "$ALPINE" \
+              /tmp/roname.bin /ro /tmp/roname setup 2>/dev/null)
+        fixture_verdict "roname: the tree is made" "tree=ok" "$got"
+        was=$(ls -lR "$ROSRC" 2>/dev/null; cat "$ROSRC/f")
+        for pf in "" 1; do
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot --bind "$ROSRC:/ro:ro" "$ALPINE" \
+                  /tmp/roname.bin /ro /tmp/roname 2>/dev/null)
+            fixture_verdict "roname${pf:+ (walk-tier)}" "calls=2706 bad=0" "$got"
+        done
+        fixture_verdict "roname: the :ro directory is as it was" "$was" \
+            "$(ls -lR "$ROSRC" 2>/dev/null; cat "$ROSRC/f")"
+        chmod -R u+rwx "$ROSRC"
+        rm -rf "$ROSRC" "$ALPINE/tmp/roname" "$ALPINE/tmp/roname.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/roname.bin
+    else
+        skip_build "fixtures/roname"
+    fi
+fi
+fi
+# A mount point is not to be removed, renamed or replaced: the host, which
+# knows of no mount, did it to the directory that is bound there.
+if want fixture/mountpoint; then
+if [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mountpoint.bin \
+            tests/arm64emu/chroot/fixtures/mountpoint.c 2>/dev/null &&
+       cp build/tests/arm64emu/chroot/fixtures/mountpoint.bin "$ALPINE/tmp/mountpoint.bin"; then
+        MPSRC="$ARM64EMU_TEST_ROOT/mountpoint_src"
+        for pf in "" 1; do
+            rm -rf "$MPSRC" "$ALPINE/tmp/mp"
+            mkdir -p "$MPSRC/rw" "$MPSRC/ro/sub" "$MPSRC/ro/d" "$MPSRC/sub" \
+                "$ALPINE/tmp/mp/rw" "$ALPINE/tmp/mp/ro"
+            echo content > "$MPSRC/fb"; : > "$ALPINE/tmp/mp/fb"
+            got=$(env ${pf:+ARM64EMU_PATHFAST_OFF=$pf} "$EMU" chroot \
+                  --bind "$MPSRC/rw:/tmp/mp/rw" --bind "$MPSRC/ro:/tmp/mp/ro:ro" \
+                  --bind "$MPSRC/sub:/tmp/mp/ro/sub" --bind "$MPSRC/fb:/tmp/mp/fb" "$ALPINE" \
+                  /tmp/mountpoint.bin /tmp/mp 2>/dev/null)
+            fixture_verdict "mountpoint${pf:+ (walk-tier)}" "rows=67 bad=0" "$got"
+            fixture_verdict "mountpoint: what is mounted is where it was${pf:+ (walk-tier)}" \
+                $'fb\nro\nro/d\nro/sub\nrw\nsub\ncontent' \
+                "$(cd "$MPSRC" && find . ! -name . | sed 's|^\./||' | LC_ALL=C sort; cat "$MPSRC/fb" 2>/dev/null)"
+        done
+        rm -rf "$MPSRC" "$ALPINE/tmp/mp" "$ALPINE/tmp/mountpoint.bin"
+        fx_rm build/tests/arm64emu/chroot/fixtures/mountpoint.bin
+    else
+        skip_build "fixtures/mountpoint"
+    fi
+fi
+fi
+# A /proc file is the same one through a link to it or to /proc, and over a
+# "..". qemu-user goes by the name as it is written.
+check_fixture procvialink $'version: link=same through=same dotdot=same both=same\nself/cmdline: link=same through=same dotdot=same both=same\nself/mounts: link=same through=same dotdot=same both=same\nself/environ: link=same through=same dotdot=same both=same\nexe: same\nclean=0' \
+    "ARM64EMU_PATHFAST_OFF=1" "walk-tier"
 check_fixture robust $'get0 rc=0 len=24\nset_badlen rc=-1 err=22\nkept rc=0 same=1\nset rc=0\nget rc=0 head=0x12340 len=24\nget_nopid rc=-1 err=3'
 # SO_GET_FILTER answers in instructions what it was asked in bytes, so the
 # caller's optlen bounds nothing the kernel writes: a 600-instruction filter
@@ -3459,6 +3929,7 @@ check_fixture pidmiss 'faults=ok'
 # Self-checking: the block is a native kernel's, unprivileged; the fake-root
 # run's is the kernel's rules for CAP_IPC_LOCK (can_do_mlock,
 # mlock_future_ok, user_shm_lock), which no unprivileged run can show.
+if want fixture/mlockvm; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/mlockvm.bin tests/arm64emu/chroot/fixtures/mlockvm.c 2>/dev/null; then
         expect=$'mlock 4 pages                                0        VmLck +16\nmlock them again                             0        VmLck +0\nmlock unaligned start, 1 byte                0        VmLck +4\nmlock unaligned length crossing a page       0        VmLck +8\nmunlock 2 of them                            0        VmLck -8\nmlock zero length                            0        VmLck +0\nmlock2 bad flag                              EINVAL   VmLck +0\nmlock2 ONFAULT 2 pages                       0        VmLck +8\nmlock across a hole                          ENOMEM   VmLck +4\nmunlock across a hole                        ENOMEM   VmLck -4\nmlock unmapped                               ENOMEM   VmLck +0\nmunlock unmapped                             ENOMEM   VmLck +0\nmlock PROT_NONE                              ENOMEM   VmLck +8\nmlock PROT_READ                              0        VmLck +8\nmunmap a locked page                         0        VmLck -4\nmprotect a locked page RO                    0        VmLck +0\nmadvise DONTNEED locked                      EINVAL   VmLck +0\nmadvise DONTNEED_LOCKED                      0        VmLck +0\nmadvise FREE locked                          EINVAL   VmLck +0\nmadvise COLD locked                          EINVAL   VmLck +0\nmadvise PAGEOUT locked                       EINVAL   VmLck +0\nmadvise COLD unlocked                        0        VmLck +0\nmadvise WILLNEED locked                      0        VmLck +0\nmmap MAP_LOCKED                              ok      \nmunmap it                                    0        VmLck -8\nmlock shared anon                            0        VmLck +8\nmadvise REMOVE locked shared                 EINVAL   VmLck +0\nmsync INVALIDATE locked                      EBUSY    VmLck +0\nmsync SYNC locked                            0        VmLck +0\nmremap grow a locked one                     ok       VmLck +16\nmremap DONTUNMAP a locked one                ok       VmLck +24\nfork child VmLck 0\nRLIMIT_MEMLOCK 0: mlock                      EPERM    VmLck +0\nRLIMIT_MEMLOCK 0: munlock                    0        VmLck +0\nRLIMIT_MEMLOCK 0: mmap MAP_LOCKED            EPERM   \nRLIMIT_MEMLOCK 0: mlockall                   EPERM    VmLck +0\nlimit +8K: mlock 1 page                      0        VmLck +4\nlimit +8K: mlock 2 more                      ENOMEM   VmLck +0\nlimit +8K: mlock 1 locked + 1 new            0        VmLck +4\nlimit: mmap MAP_LOCKED 2 pages               EAGAIN  \nlimit: mlockall CURRENT                      ENOMEM   VmLck +0\nmlockall 0                                   EINVAL   VmLck +0\nmlockall ONFAULT alone                       EINVAL   VmLck +0\nmlockall bad flag                            EINVAL   VmLck +0\nmlockall FUTURE                              0        VmLck +0\nmmap after MCL_FUTURE                        ok       VmLck +12\nbrk after MCL_FUTURE                         ok       VmLck +12\nMCL_FUTURE, mmap over the limit              EAGAIN  \nMCL_FUTURE, brk over the limit               fail    \nfork child of MCL_FUTURE: mmap VmLck +0\nafter an exec under MCL_FUTURE: VmLck 0, mmap VmLck +0\nmunlockall                                   0        VmLck -104\nmmap after munlockall                        ok       VmLck +0\nmlockall CURRENT|ONFAULT: 0, VmLck rose: 1, an earlier mapping refuses DONTNEED: EINVAL\nanother process reads its VmLck: 1\nmunlockall: 0, VmLck 24\nshmctl SHM_LOCK                              0        VmLck +0\nSHM_LOCKED in mode: 1\nshmctl SHM_LOCK again                        0        VmLck +0\nshmctl SHM_UNLOCK                            0        VmLck +0\nSHM_LOCKED in mode: 0\nRLIMIT_MEMLOCK 0: SHM_LOCK                   EPERM    VmLck +0\nlimit 1 page: SHM_LOCK 4 pages               ENOMEM   VmLck +0\nSHM_LOCK bad id                              EINVAL   VmLck +0\ndone'
@@ -3473,6 +3944,7 @@ if [ -n "$AGCC" ]; then
     else
         skip_build "fixtures/mlockvm"
     fi
+fi
 fi
 # SCM_RIGHTS into a control buffer with room for fewer descriptors than were
 # sent: the kernel installs only what the buffer can report and releases the
@@ -3548,7 +4020,13 @@ check_fixture fiemapio $'one_run=0 mapped=1 last=1 untouched=1\none_run_badr=53 
 # the same answers over that, a BOTHER rate and a rate set through the pty's
 # master included.
 check_fixture termios2 $'get2=0 errno=0 whole=1 tail=1 prefix=1\nset2=0 errno=0 readback=1\nsetsw2=0 errno=0 readback=1\nsetsf2=0 errno=0 readback=1\nmaster_set2=0 errno=0 readback=1\nmaster_get2=0 speed=1\nget2_fault=-1 errno=14\nset2_fault=-1 errno=14\npipe=-1 errno=25\ndone' \
-    "ARM64EMU_TERMIOS2_FORCE_DENY=1" "denied tier"
+    "ARM64EMU_TERMIOS2_FORCE_DENY=1" "denied tier" \
+    "ARM64EMU_TERMIOS2_FORCE_DENY=1 ARM64EMU_TCSETSF_FORCE_DENY=1" "Android 8 tier"
+# tcsetattr(TCSAFLUSH), which Android 8's policy refuses on a pty where it lets
+# TCSETS, TCSETSW and TCFLSH through: served from those two (sys_file.c,
+# tc_setsf_refused), with a kernel's answers either way.
+check_fixture tcsetsf $'setsf=0 errno=0 readback=1 typed=1 left=-11\nsetsw=0 typed=1 left=6\nsetsf_fault=-1 errno=14\npipe=-1 errno=25\ndir=-1 errno=25\ndone' \
+    "ARM64EMU_TCSETSF_FORCE_DENY=1" "denied tier"
 # TIOCGSID (tcgetsid): the session of a terminal over a real pty -- ENOTTY with
 # no session, a child that setsid()s and takes the pty reads its own pid from
 # the slave and from the master, the parent reads it from the master and is
@@ -3788,6 +4266,7 @@ dio_case() {   # dio_case <mode> <label> <expected without a host compiler>
         fixture_verdict "$label${eng:+ (jit)}" "$exp" "$got"
     done
 }
+if want fixture/odirect; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/odirect.bin tests/arm64emu/chroot/fixtures/odirect.c 2>/dev/null; then
         dio_dirs=("$PWD" "${TMPDIR:-/tmp}" /var/tmp "$HOME")
@@ -3821,6 +4300,7 @@ if [ -n "$AGCC" ]; then
     else
         skip_build "fixtures/odirect"
     fi
+fi
 fi
 # execve's argument-limit accounting (elf.c and the argv/envp import in
 # sys_proc.c). A kernel measures argv+envp
@@ -3905,6 +4385,7 @@ check_fixture forkfds $'openers: bad=0/200\nfifo_open: bad=0/50\nsemop: bad=0/50
 # against the host's own limit). Self-checking: qemu-user hands the value to
 # its host kernel and applies none of it to the guest. The per-thread and
 # cross-process semantics are c/personality's, against the oracle.
+if want fixture/personality; then
 PERS_EXPECT=$'refuse 0x8: r=-1 errno=22 now=00040000\nrefuse 0x20008: r=-1 errno=22 now=00040000\nrefuse 0x8000008: r=-1 errno=22 now=00040000\nrefuse 0x108: r=-1 errno=22 now=00040000\ntype 0x18 kept: 00000018\nuname26 2.6.61-arm64emu\nuname 6.1.0-arm64emu\nrw-page before SIGSEGV\nmmap r r-xp w -w-p none ---p\nmprotect rw rwxp w -w-p\nbrk rwxp\nshmat ro r-xs\nrw-page under it 42\nexec 00120000 mmap(r) r--p rw-page SIGSEGV\npage0 follows the limit\ndone'
 ARM64EMU_KEEP_TESTBINS=1 check_fixture personality "$PERS_EXPECT"
 # ...and on a host whose vm.mmap_min_addr is 0, where MMAP_PAGE_ZERO does map
@@ -3941,6 +4422,7 @@ else
     echo "SKIP fixture: personality (mmap_min_addr 0) ($pers_why)"
 fi
 rm -f build/cache/arm64emu/chroot/mmap_min_addr0; fx_rm build/tests/arm64emu/chroot/fixtures/personality.bin
+fi
 # An execve from a secondary thread: the new image keeps what was pending on
 # the exec'ing thread and on the process, and loses what was pending on the old
 # main thread and on the threads de_thread killed -- the main thread carries on
@@ -3957,7 +4439,8 @@ check_fixture execsigflags $'sig 17: default, flags 0x0, mask empty\nsig 10: ign
 # Self-checking: qemu-user writes no descriptor for a vfork child and turns
 # exit signals into its own. The block is the kernel's (6.17), but for the two
 # thread rows, which are the 6.1 the emulator advertises (see the fixture).
-check_fixture clonepidfd $'pidfd_open a thread: EINVAL\nclone pidfd: ok\nwaitid clone pidfd: ok\nclone child: pid_ok=1 status=3\nclone pidfd|parent_settid: EINVAL\nclone pidfd|thread: EINVAL\nclone pidfd|detached: EINVAL\nclone pidfd, null parent_tid: EFAULT\nvfork pidfd: ok\nwaitid exit-0 child without __WCLONE: ECHILD\nwait4 exit-0 child without __WCLONE: ECHILD\nwaitid exit-0 child with __WCLONE: ok\nexit-0 child: pid_ok=1 status=0\nSIGCHLD for the exit-0 child: 0\nwait4 SIGUSR2 child plain: ECHILD\nwait4 SIGUSR2 child with __WALL: ok\nSIGUSR2 child: status=0 SIGCHLD=0 SIGUSR2=1\nwait4 ordinary child with __WCLONE: ECHILD\nwait4 ordinary child: ok\nordinary child: status=5 SIGCHLD=1\ndone'
+check_fixture clonepidfd $'pidfd_open a thread: EINVAL\nclone pidfd: ok\nwaitid clone pidfd: ok\nclone child: pid_ok=1 status=3\nclone pidfd|parent_settid: EINVAL\nclone pidfd|thread: EINVAL\nclone pidfd|detached: EINVAL\nclone pidfd, null parent_tid: EFAULT\nvfork pidfd: ok\nwaitid exit-0 child without __WCLONE: ECHILD\nwait4 exit-0 child without __WCLONE: ECHILD\nwaitid exit-0 child with __WCLONE: ok\nexit-0 child: pid_ok=1 status=0\nSIGCHLD for the exit-0 child: 0\nwait4 SIGUSR2 child plain: ECHILD\nwait4 SIGUSR2 child with __WALL: ok\nSIGUSR2 child: status=0 SIGCHLD=0 SIGUSR2=1\nwait4 ordinary child with __WCLONE: ECHILD\nwait4 ordinary child: ok\nordinary child: status=5 SIGCHLD=1\ndone' \
+    "ARM64EMU_PIDFD_FORCE_OLD=1" "old-pidfd tier"
 # A wait for any child or a process group with a clone child about, which
 # the host would answer with whichever child is ready first: answered a child
 # at a time over the kind the kernel's rule selects (sys_proc.c,
@@ -3981,6 +4464,42 @@ check_fixture sigchldflags $'nocldwait handler: notices=1 code=1 wait=ECHILD\nno
 # still take it for a clone child. Self-checking: qemu-user gives a clone
 # child SIGCHLD; the block is the kernel's.
 check_fixture clonenotice $'blocked, sigtimedwait: SIGUSR2 code=1 from the child=1 status=3\n  then: pending SIGCHLD=0 SIGUSR2=0\nblocked, handler: runs=1 code=1 from the child=1 status=4\nordinary first: handler runs=1 from the clone child=1 status=5\n  then: pending SIGCHLD=1 SIGUSR2=0\n  SIGCHLD: taken from the ordinary child=1 status=1\nclone child first: pending SIGCHLD=1 SIGUSR2=1\n  SIGCHLD: taken from the ordinary child=1 status=2\n  SIGUSR2: taken from the clone child=1 status=6\nexit-0 child: pending SIGCHLD=0 SIGUSR2=0\n  SIGCHLD: nothing\nsigtimedwait for SIGCHLD: nothing\n  then: pending SIGCHLD=0 SIGUSR2=1\nsignalfd for SIGUSR2: read code=1 pid=0 status=0 band is the pid=1 fd=9\nsignalfd for SIGCHLD: nothing\nreaped first: reaped status=10\n  SIGUSR2: taken from the child=1 status=10\n  then: pending SIGCHLD=0 SIGUSR2=0\nafter exec: SIGCHLD=1 code=2 from the child=1, SIGUSR2=0\nafter exec, plain wait: ECHILD\nafter exec, __WCLONE wait: found, killed by 15\nafter exec, SIGCHLD ignored: usr2=0, __WCLONE wait: ECHILD\ndone'
+# ...and an ordinary child's SIGCHLD the watcher hands back while another host
+# SIGCHLD is pending -- the clone child's death, one somebody sent -- which the
+# host drops behind that one: whoever takes the other must find it, at once and
+# once (signal.c, cw_resend, sig_chld_sync). Self-checking, as above; the tier
+# holds the watcher long enough for the other to be sent meanwhile, every time.
+check_fixture chldbehind $'handler, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nhandler, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsigtimedwait, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsigtimedwait, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nsignalfd, behind it a clone child\'s death: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=1\nsignalfd, behind it a sent SIGCHLD: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0\nhandler, behind it nothing: SIGCHLD=1 code=2 from the child=1, again=0, SIGUSR2=0' \
+    "ARM64EMU_SIGCHLD_WATCH_DELAY=40" "slow-watcher tier"
+# A signalfd in a poll, a select and an epoll set, in a process with a child
+# whose death the host's SIGCHLD misreports: readable for a signal that is
+# pending, at once, and for nothing else (sys_sig.c, "a signalfd in a wait").
+# The second row holds the watcher at each notice, so every one is in its hand
+# as the wait looks. Self-checking: qemu-user gives a clone child SIGCHLD; the
+# block is the kernel's.
+check_fixture sfdready $'poll: a dead child missed 0, a clone child\'s death told 0\nselect: a dead child missed 0, a clone child\'s death told 0\nepoll: a dead child missed 0, a clone child\'s death told 0\npoll of the epoll set: a dead child missed 0, a clone child\'s death told 0\nbeside a ready pipe: missed 0\na clone child\'s own signal: poll missed 0, sigpending wrong 0, sigtimedwait missed 0\n...unblocked: late 0\npoll, asleep: told of a clone child\'s death 0, short 0\nselect, asleep: told of a clone child\'s death 0, short 0\nepoll, asleep: told of a clone child\'s death 0, short 0\npoll of the epoll set, asleep: told of a clone child\'s death 0, short 0\nppoll, asleep: time left or an answer 0\nlevel: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\nedge: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\none-shot: told of a clone child\'s death 0, a child\'s lost 0, told twice 0\na pipe with the same data: empty, told 0; ready, not told of alone 0\na blocking read of what poll said is readable: wrong 0\na traced child: told of before its tracer was 0, wrong after 0\na traced clone child: told of before its tracer was 0, wrong after 0\ndone' \
+    "ARM64EMU_SIGCHLD_WATCH_DELAY=3" "slow-watcher tier"
+# Clone children killed as they are born, together, beside an ordinary child,
+# and born together: each death told of once, with its own signal, and none of
+# the ordinary ones lost behind it or told again (sys_proc.c, "clone children";
+# signal.c, chld_judged). Self-checking: as above.
+check_fixture clonebirth $'killed at birth: clone child wrong 0, ordinary child wrong 0\nno child left: ECHILD, __WALL ECHILD, __WCLONE ECHILD\na clone child alone: ECHILD, __WALL none ready, __WCLONE none ready\nkilled together at birth, SIGCHLD blocked: lost 0, extra 0\nkilled together at birth, SIGCHLD default: lost 0, extra 0\nkilled together at birth, SIGCHLD handled: lost 0, extra 0\nkilled together, SIGCHLD blocked: lost 0, extra 0\nkilled together, SIGCHLD default: lost 0, extra 0\nkilled together, SIGCHLD handled: lost 0, extra 0\nan ordinary child beside it, SIGCHLD blocked, told first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD handled, told first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD blocked, waited for first: lost 0, wrong 0, extra 0\nan ordinary child beside it, SIGCHLD handled, waited for first: lost 0, wrong 0, extra 0\ndead ordinary children, SIGCHLD taken: told in 12 of 12, again 0\ndead ordinary children, SIGCHLD discarded: told later 0\ndead ordinary children, SIGCHLD taken before any clone child: told in 12 of 12, again 0\nborn together: wrong 0\ndone'
+# A child's SIGCHLD that is not to end a wait does not, a clone child about:
+# one taken by the watcher after it had woken the guest's thread (signal.c,
+# sig_chld_stolen; seen on a loaded machine only), and one at its default let
+# through by the wait's own mask (sys_file.c, pwait_mask_leave).
+# Self-checking: as above.
+check_fixture chldwake $'default: EINTR for nothing 0\nignored: EINTR for nothing 0\nhandled: EINTR for nothing 0\nhandled, by the wait\'s mask: EINTR for nothing 0\nppoll, child dead meanwhile: timeout, SIGCHLD pending 0\npselect, child dead meanwhile: timeout, SIGCHLD pending 0\nepoll_pwait, child dead meanwhile: timeout, SIGCHLD pending 0\nppoll, child dead before: timeout, SIGCHLD pending 0\npselect, child dead before: timeout, SIGCHLD pending 0\ndone'
+# What a process has blocked and pending stays pending until its own
+# rt_sigaction has it ignored: past its last clone child, an execve that drops a
+# handler, a tracer that lets go; and that rt_sigaction discards it while a
+# clone child or a tracer has it caught (signal.c, sig_host_set and
+# sig_discard_pending). Self-checking: as above.
+check_fixture pendkeep $'dead a moment before the last clone child goes: lost 0, taken 10 of 10\ndead 20 ms before the last clone child goes: lost 0, taken 10 of 10\nignored: one sent lost 0, one pending past it 0 of 40\nset to be ignored, no clone child: pending before 4, after 0, later 0\nset to be ignored, a clone child about: pending before 4, after 0, later 0\nafter an execve, at their default: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, with flags: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, handled: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\nafter an execve, ignored: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\ntraced: CHLD 1 URG 1 WINCH 1 CONT 1 USR2 1\n...and URG and CONT ignored: CHLD 1 URG 0 WINCH 1 CONT 0 USR2 1\nURG sent again, and the tracer gone: CHLD 1 URG 1 WINCH 1 CONT 0 USR2 1\na wait ended for nothing: epoll_wait 0, nanosleep 0; pending 0\ndone'
+# A signal sent to a child as soon as it has a pid, or into an execve, is not
+# lost (signal.c, sig_fork_child and sigq_exec). Self-checking: the block is
+# the kernel's.
+check_fixture earlysig $'forked: 0 of 40 lost\nin an execve: 0 of 40 lost\nhandled: 0 of 40 lost\nkept from the child: 1, the parent\'s own: 1'
 # The emulator's own threads never end, going dormant when not needed, and
 # sleep across a fork (signal.c, "the emulator's own threads, and fork"): a
 # clone child's notice each round, with SIGCHLD blocked, needs the SIGCHLD
@@ -3988,12 +4507,55 @@ check_fixture clonenotice $'blocked, sigtimedwait: SIGUSR2 code=1 from the child
 # thread -- which under qemu-user a fork met by a helper's end left waiting
 # forever. Self-checking: the block is the kernel's.
 check_fixture helperfork $'clone children\'s notices: 12 of 12\nforks done: 240 of 240'
+# A guest's fork holds every other thread of its process where none is
+# inside the libc (sys_proc.c, "a fork with its siblings held"): Android 8's
+# Bionic hands a fork child its systrace lock held whenever a sibling
+# contends a mutex as the copy is made, and a Go build under --jit hung on
+# it. The hold itself shows only while ARM64EMU_FORK_DELAY keeps it up (the
+# `held` rows); the default rows are what it must not show as -- a wait cut
+# short or its timeout started over, a hang with threads coming and going,
+# an execve racing the forks refused. Self-checking: every line is the
+# kernel's. `timeout -k` for a hold never let go, which no guest alarm
+# survives.
+if want fixture/forkhold; then
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -pthread -o build/tests/arm64emu/chroot/fixtures/forkhold.bin \
+            tests/arm64emu/chroot/fixtures/forkhold.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        fh_want=$'forks: 60 of 60\nnanosleep: 0, kept its deadline\nread: 5 bytes\nfutex: woken\nsigsuspend: EINTR, the handler run 1 time\nwait4: the child, status 7\nsigtimedwait: EAGAIN, kept its deadline\npoll: 0, kept its deadline\nsemop: done\nthreads came and went: yes\nexec under forks: made'
+        fh_held=$'fork: made\na running sibling held for it: yes'
+        # A sibling that never parks costs each fork 2 s and a notice, not a
+        # wrong answer: the notice fails the row as surely as the answer.
+        fh_err=build/tests/arm64emu/chroot/fixtures/forkhold.err
+        fh_note() {
+            local n
+            n=$(grep -m1 "did not stop within\|holds an emulator lock" "$fh_err")
+            [ -z "$n" ] || printf '\nnotice: %s' "$n"
+        }
+        for eng in "" "--jit"; do
+            got=$(timeout -k 5 90 "$EMU" chroot $eng / \
+                      build/tests/arm64emu/chroot/fixtures/forkhold.bin 2>"$fh_err")
+            fixture_verdict "forkhold${eng:+ (jit)}" "$fh_want" "$got$(fh_note)"
+            got=$(ARM64EMU_FORK_DELAY=300 timeout -k 5 90 "$EMU" chroot $eng / \
+                      build/tests/arm64emu/chroot/fixtures/forkhold.bin held 2>"$fh_err")
+            fixture_verdict "forkhold (held${eng:+, jit})" "$fh_held" "$got$(fh_note)"
+        done
+        rm -f "$fh_err"
+        fx_rm build/tests/arm64emu/chroot/fixtures/forkhold.bin
+    else
+        skip_build "fixtures/forkhold"
+    fi
+fi
+fi
 # A guest zombie is a guest task until it is reaped -- kill(pid, 0),
 # getpgid, getsid and /proc/<pid> find it, ptrace refuses it -- with a
 # zombie's /proc: no mm, no fs context, no mount namespace (proctab.c,
-# proctab_zombie). Both endings, an exit and a SIGKILL. Self-checking: the
-# block is the kernel's.
-check_fixture zombieproc "$(printf '%s\n' exited: '  /proc/<pid>: listed' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' 'killed by SIGKILL:' '  /proc/<pid>: listed' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' done)"
+# proctab_zombie). Both endings, an exit and a SIGKILL. And once more where
+# the host's /proc hides a zombie, as a hidepid /proc before 4.10 does (a
+# Galaxy S7's 3.18): the emulator serves its directories, its place in /proc
+# and its status, stat and statm (sys_procfs.c, "a zombie the host hides").
+# Self-checking: the block is the kernel's.
+check_fixture zombieproc "$(printf '%s\n' exited: '  /proc/<pid>: listed' $'  its listing has status: yes, openat(dir, "status"): State:\tZ (zombie)' '  stat /proc/<pid>: a directory, 555' '  in the /proc listing: 1 time' '  task: itself alone' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' 'killed by SIGKILL:' '  /proc/<pid>: listed' $'  its listing has status: yes, openat(dir, "status"): State:\tZ (zombie)' '  stat /proc/<pid>: a directory, 555' '  in the /proc listing: 1 time' '  task: itself alone' '  cmdline: 0 bytes' '  environ: open Permission denied' '  auxv: open Permission denied' $'  status: State:\tZ (zombie), Vm lines 0' '  stat: state Z, vsize 0, rss 0' '  statm: 0 0 0 0 0 0 0' '  maps: 0 bytes' '  smaps: 0 bytes' '  smaps_rollup: open No such process' '  numa_maps: 0 bytes' '  mem: open Permission denied' '  pagemap: open Permission denied' '  mounts: open Invalid argument' '  mountinfo: open Invalid argument' '  exe: readlink No such file or directory' '  cwd: readlink No such file or directory' '  root: readlink No such file or directory' '  kill(pid, 0): 0' '  getpgid: ours' '  getsid: ours' '  ptrace attach: Operation not permitted' '  reaped: 1, then kill: No such process' done)" \
+    "ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE=1" "hidden-zombie tier"
 # ...and once it is reaped where the emulator does not see it -- by the
 # host, for a parent that ignores SIGCHLD -- or dies without a word (SIGKILL),
 # its registry entry outlives it, and a new guest process the host gives the
@@ -4001,6 +4563,7 @@ check_fixture zombieproc "$(printf '%s\n' exited: '  /proc/<pid>: listed' '  cmd
 # pid is steered from outside the emulator, in a user and pid namespace of
 # bubblewrap's, through ns_last_pid (the fixture has the protocol).
 # Self-checking: the block is the kernel's, under the same helper.
+if want fixture/pidreuse; then
 PR_HELPER='D=$1; shift; rm -f "$D"/*.pid "$D"/*.go "$D/tick"
 mkfifo "$D/tick"; exec 3<>"$D/tick"
 "$@" &
@@ -4028,6 +4591,7 @@ else
     echo "SKIP fixture: pidreuse (no bubblewrap user and pid namespace with a writable ns_last_pid)"
 fi
 fx_rm build/tests/arm64emu/chroot/fixtures/pidreuse.bin
+fi
 # What a child's notice carries -- code, pid, status and the child's user and
 # system time in clock ticks -- through a handler, sigwaitinfo and a signalfd,
 # and for a clone child that dies with another signal (signal.c,
@@ -4039,7 +4603,8 @@ check_fixture chldinfo $'handler: code=1 status=7 pid=child times ok\nsigwaitinf
 # signalfd: an ILP32 host's long is 4 bytes, and the layout it hands over is
 # not the guest's (signal.c, sig_poll_layout). Self-checking: the block is
 # the kernel's.
-check_fixture sigpoll $'O_ASYNC, handler: code=1 band=0x41 fd the right one\nO_ASYNC, sigwaitinfo: code=1 band=0x41 fd the right one\nO_ASYNC, signalfd: code=1 band=0x41 fd the right one\nSI_SIGIO, handler: code=-5 band=0x1234567 fd=42\nSI_SIGIO, sigwaitinfo: code=-5 band=0x1234567 fd=42\nSI_SIGIO, signalfd: code=-5 band=0x1234567 fd=42\ndone'
+check_fixture sigpoll $'O_ASYNC, handler: code=1 band=0x41 fd the right one\nO_ASYNC, sigwaitinfo: code=1 band=0x41 fd the right one\nO_ASYNC, signalfd: code=1 band=0x41 fd the right one\nSI_SIGIO, handler: code=-5 band=0x1234567 fd=42\nSI_SIGIO, sigwaitinfo: code=-5 band=0x1234567 fd=42\nSI_SIGIO, signalfd: code=-5 band=0x1234567 fd=42\ndone' \
+    "ARM64EMU_SIGNALFD_FORCE_CODE16=1" "short-code tier"
 # Whose a signal is: the si_pid and si_uid of kill, tgkill, a child's notice,
 # a signalfd record, waitid, a queued siginfo and SIGPIPE -- the sender as the
 # guest sees it, its pid and its real uid (signal.c, sig_ident; proctab.c,
@@ -4049,6 +4614,7 @@ check_fixture sigpoll $'O_ASYNC, handler: code=1 band=0x41 fd the right one\nO_A
 # SIGUSR1 from outside the guest, which a kernel reports from pid 0 with the
 # outside uid mapped. Self-checking: the block is the kernel's, the outside
 # row in a bubblewrap user and pid namespace.
+if want fixture/sigident; then
 SIGID_EXPECT=$'kill from a child: code=0 pid ok, uid ok\ntgkill from a child: code=-6 pid ok, uid ok\nsender reaped first, sigwaitinfo: code=0 pid ok, uid ok\nsignalfd: code=0 pid ok, uid ok\nsigqueue, made up: code=-1 pid ok, uid ok\nsigqueue, its own: code=-1 pid ok, uid ok\nSIGCHLD: code=1 pid ok, uid ok\nwaitid: code=1 pid ok, uid ok\nSIGPIPE: code=0 pid ok, uid ok\ndone'
 if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigident.bin tests/arm64emu/chroot/fixtures/sigident.c 2>/dev/null; then
     for fid in "" -u; do
@@ -4073,6 +4639,7 @@ if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/sigident.bin test
     fx_rm build/tests/arm64emu/chroot/fixtures/sigident.bin
 else
     skip_build fixtures/sigident
+fi
 fi
 # What a tracer that is not the tracee's parent is told by SIGCHLD: CLD_TRAPPED
 # with the exit code for every ptrace stop, CLD_STOPPED with the stop signal
@@ -4104,6 +4671,7 @@ check_fixture rpjobctl $'== group stop (attach)\n  tracer attach 0\n  tracer wai
 # kernel's.
 check_fixture attachstopped $'SIGTSTP, attach: wait the tracee sig=20 event=0, notice [5 20]\nSIGTSTP, attach, the parent took it: wait the tracee sig=20 event=0, notice [5 0]\nSIGTSTP, seize: wait the tracee sig=20 event=128, notice [5 20]\nSIGTSTP, seize, the parent took it: wait the tracee sig=20 event=128, notice [5 0]\nSIGSTOP, attach: wait the tracee sig=19 event=0, notice [5 19]\nSIGSTOP, attach, the parent took it: wait the tracee sig=19 event=0, notice [5 0]\nSIGSTOP, seize: wait the tracee sig=19 event=128, notice [5 19]\nSIGSTOP, seize, the parent took it: wait the tracee sig=19 event=128, notice [5 0]\ndone'
 check_fixture tracerwatch $'tracer notice: code=2 status=9 from the tracee\ntracer wait: the tracee, killed by 9\ndone'
+if want fixture/tracerwatch; then
 if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tracerwatch.bin tests/arm64emu/chroot/fixtures/tracerwatch.c 2>/dev/null; then
     rm -f build/cache/arm64emu/chroot/tracerwatch.pid
     timeout -k 5 30 "$EMU" chroot / "$PWD/build/tests/arm64emu/chroot/fixtures/tracerwatch.bin" outside \
@@ -4119,6 +4687,7 @@ if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tracerwatch.bin t
     fx_rm build/tests/arm64emu/chroot/fixtures/tracerwatch.bin
 else
     skip_build fixtures/tracerwatch
+fi
 fi
 # A traced child's death, to its real parent when the tracer is another
 # process: only once the tracer has reaped it, or is gone -- the parent's
@@ -4136,6 +4705,7 @@ check_fixture heldzombie $'tracer reaps it:\n  before: wait(child)=nothing yet, 
 # child's notice, then the tracer's. Only that case: the others time the
 # parent's waits against the tracer's, which a parent held that long would not
 # keep either.
+if want fixture/heldzombie; then
 if [ -n "$AGCC" ] && "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/heldzombie.bin \
         tests/arm64emu/chroot/fixtures/heldzombie.c 2>/dev/null; then
     got=$(ARM64EMU_SIGCHLD_DELAY=300 timeout -k 5 60 "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/heldzombie.bin killed 2>/dev/null)
@@ -4143,6 +4713,7 @@ if [ -n "$AGCC" ] && "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures
     fx_rm build/tests/arm64emu/chroot/fixtures/heldzombie.bin
 else
     skip_build "fixtures/heldzombie (slow-notice tier)"
+fi
 fi
 # The arm64 tagged-address ABI (mem.c, uaddr_tag_refused; sys.h, guest_access_ok):
 # managed addresses untagged always, dereferenced ones EFAULT until the thread
@@ -4214,6 +4785,7 @@ check_fixture sigtramp $'on_trampoline=0\ndone'
 # host's own file, and only a real rootfs shows that it is served, not hidden.
 proctid_expect=$'own_exists=1\nown_listed=0\nown_status_pid=1 tgid=1\nown_comm=worker\nown_cmdline_same=1\nown_environ_same=1\nown_exe_same=1\nown_task_lists=1 1\nown_maps_covers_main=1\nown_fd_same=1\nother_exists=1\nother_listed=0\nother_status_pid=1 tgid=1\nother_comm=worker\nother_cmdline_same=1\nother_environ_same=1\nother_exe_same=1\nother_task_lists=1 1\ngone=1\ndone'
 check_fixture proctid "$proctid_expect"
+if want fixture/proctid; then
 if [ -d "$ALPINE/tmp" ] && [ -n "$AGCC" ] &&
    "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/proctid.bin tests/arm64emu/chroot/fixtures/proctid.c \
         $ARM64EMU_TESTLIBS 2>/dev/null; then
@@ -4222,6 +4794,7 @@ if [ -d "$ALPINE/tmp" ] && [ -n "$AGCC" ] &&
         "$("$EMU" chroot "$ALPINE" /tmp/ci_proctid 2>/dev/null)"
     rm -f "$ALPINE/tmp/ci_proctid"
     fx_rm build/tests/arm64emu/chroot/fixtures/proctid.bin
+fi
 fi
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
@@ -4327,7 +4900,41 @@ check_fixture dontunmap $'shrink: Invalid argument\ngrow: Invalid argument\nno_m
 # native kernel's, and qemu-user hands the host an ordinary file for maps.
 # The tier row is the one with a backing file of its own to protect.
 check_fixture reflinkobj $'reopen=1\nmaps<-zero=EXDEV/EXDEV\nmaps<-exe=EXDEV/EXDEV\ncomm<-zero=EXDEV/EXDEV\nmaps<-m1=EXDEV/EXDEV\nm1<-maps=EXDEV/EXDEV\nm1<-zero=EXDEV/EXDEV\nm1<-exe=EXDEV/EXDEV\nreg<-m1=EXDEV/EXDEV\nm1<-reg=EXDEV/EXDEV\nmaps<-maps=EBADF/EBADF\nmaps<-comm=EBADF/EBADF\ncomm<-comm=EBADF/EBADF\nm2ro<-m1=EBADF/EBADF\nm2ap<-m1=EBADF/EBADF\nm1<-m2ap=EBADF/EBADF\ncomm<-maps=EOPNOTSUPP/EOPNOTSUPP\nm1<-m2=EOPNOTSUPP/EOPNOTSUPP\nm1<-m1=EOPNOTSUPP/EOPNOTSUPP\nm1<-(-1)=EBADF/EBADF\nm1<-999=EBADF/EBADF\nmaps<-999=EBADF/EBADF\n999<-m1=EBADF/EBADF\nm1<-hi32(m2)=EOPNOTSUPP\nm1<-badptr=EFAULT\n999<-badptr=EBADF\nseal=0\nsealed<-m2=EOPNOTSUPP/EOPNOTSUPP\nsealed<-exe=EXDEV/EXDEV\ncontent=aaaa\nreopen_rw=1\nreopen_write=EPERM\nreopen_pwrite=EPERM\nreopen_seals=8\ncontent=aaaa\ndone' \
-    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier"
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1" "path-denied tier, old-future-write tier"
+# ---- a memfd re-opened through its /proc fd link: a description of its own --
+# Mode, flags and position of its own, shared by dup and fork, handed over
+# SCM_RIGHTS mode and all. Android's SELinux policy refuses the open, and the
+# emulator serves it with a host dup whose description's state it keeps itself
+# (sys_ofd.c): the (path-denied tier) rows are that route off a device, the
+# plain ones the host's own open, and both must print what a real kernel does
+# (checked natively on a 7.0 AArch64 kernel). mfdreopenv2 is the calls a 3.18
+# host lacks (copy_file_range, preadv2/pwritev2), skipped where the emulator's
+# host has none of them; mfdlock is a lock the reopen's mode allows, skipped
+# where the host refuses every lock on a memfd (Android's policy: EACCES). ----
+check_fixture mfdreopen $'ro open=ok acc=0 read=5:hello pos=5 orig=11\nro write=EBADF pwrite=EBADF writev=EBADF ftruncate=EINVAL fallocate=EBADF punch=EBADF badmode=EOPNOTSUPP\nro mmap_shared_rw=EACCES mmap_private_rw=ok mmap_shared_r=ok mprotect_rw=EACCES\nro get_seals=0 add_seals=EPERM add_bad_seals=EPERM setlk_wr=EBADF fionread=6\nro seek_end=11 data=2 hole=11 data_past=ENXIO neg=EINVAL pos=11\nwa open=ok acc=1025 write=1 pos=12 pwrite=1 pos=12\nwa read=EBADF pread=EBADF readahead=EBADF mmap=EACCES setlk_rd=EBADF\ncontent=13:hello world!?\norig pos=11 acc=2\nwa setfl=ok acc=1 nonblock=1 orig_nonblock=0 write_at=1 pos=2\ncontent=13:hEllo world!?\ndup read=1:  pos=6\nchild read=2:wo\nafter_child pos=8\nvec readv=4:rld! pos=12 preadv_at=1 pos=12\nsendfile out=3 pos=9 orig=11 piped=3:wor off_out=2 off=2 pos=9\nsendfile in=2 rw_pos=4 r_pos=11 to_ro=EBADF to_append=EINVAL from_wo=EBADF\ncontent=13:hEldo world!?\nsplice to_append=EINVAL in=2 w_pos=5 out=4 r_pos=4 piped=4:hElS from_wo=EBADF to_ro=EBADF\ncontent=13:hElSP world!?\nopen excl=EEXIST directory=ENOTDIR reopen_of_ro=ok acc=2 pos=0\nsend sent=1\nchild got=2 trunc=0 [acc=0 pos=3] [acc=0x1 pos=5] write_ro=EBADF\nself got=1 trunc=1 [acc=0 pos=3] at_next=1 leaked=0\nself got=2 trunc=0 [acc=0x1 pos=5] [acc=0 pos=3] in_order=1\nchurn failed_at=-1 leaked=0\ntrunc open=ok size=0 r_pos=3\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+check_fixture mfdreopenv2 $'v2 preadv2_cur=2:wo pos=8 preadv2_at=2:he pos=8 pwritev2_ro=EBADF pwritev2_cur=2 rw_pos=3 pwritev2_at=1 rw_pos=3 pwritev2_append=1 w_pos=12 orig=11\ncontent=12:HELlo world!\ncfr copy=3 r_pos=3 rw_pos=11 copy_at=2 off_in=2 off_out=4 r_pos=3 rw_pos=11\ncfr flags=EINVAL to_ro=EBADF from_wo=EBADF to_append=EBADF same=EINVAL rw_pos=0\ncontent=12:HEHEo woHEL!\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+check_fixture mfdlock $'ro open=ok setlk_rd=ok unlock=ok\ndone' \
+    "ARM64EMU_OWNFD_FORCE_DENY=1" "path-denied tier" \
+    "ARM64EMU_MEMFD_FORCE_FILE=1" "memfd-tier" \
+    "ARM64EMU_OWNFD_FORCE_DENY=1 ARM64EMU_MEMFD_FORCE_FILE=1" "path-denied tier, memfd-tier"
+# ---- F_SEAL_FUTURE_WRITE as every process the memfd reaches sees it: forked
+# before the seal, sent over SCM_RIGHTS, across execve -- on a host before 5.1
+# the emulator's own seal, held in the registry (sys_misc.c, proctab.c), and
+# the churn row the file tier's registry used to run out on at the 256th
+# sealable memfd. Not over the file tier itself, whose registry still keeps
+# every memfd it registers (c/memfd_seals(memfd-tier) is its seal surface). ----
+check_fixture mfdfuture $'seal bad_bits=EINVAL future_write=ok again=ok seals=18 live=Z\nforked write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nforked sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=ok grow=ok seals=18\nreceived write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nreceived sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\nsealer write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nsealer sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\nother write=ok mmap_shared_rw=ok seals=0\nrefused unsealable=EPERM after_seal_seal=EPERM other_write=ok\nchurn failed_at=-1 err=ok kept=8 still_sealed=8\nexec write=EPERM pwrite=EPERM writev=EPERM pwritev2=EPERM punch=EPERM splice=EPERM\nexec sendfile=EPERM copy_range=EPERM mmap_shared_rw=EPERM mmap_shared_r=ok mprotect_rw=EACCES mmap_private_rw=ok ftruncate=EPERM grow=ok seals=18\ndone' \
+    "ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1" "old-future-write tier" \
+    "ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD=1 ARM64EMU_OWNFD_FORCE_DENY=1" "old-future-write tier, path-denied tier"
 
 # RUSAGE_CHILDREN is the guest's own children's (sys_proc.c children_rusage,
 # proctab.c helper_charge): the broker spawn's middle child, which the
@@ -4343,6 +4950,7 @@ check_fixture reflinkobj $'reopen=1\nmaps<-zero=EXDEV/EXDEV\nmaps<-exe=EXDEV/EXD
 # host that ignores the flag (the nocld tier, qemu-user) -- folded in whole
 # where the kernel folds nothing; and with two such reaps to take back out,
 # the CPU time per child truncated to microseconds left one standing.
+if want fixture/helperusage; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/helperusage.bin \
             tests/arm64emu/chroot/fixtures/helperusage.c 2>/dev/null; then
@@ -4358,6 +4966,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/helperusage"
     fi
 fi
+fi
 
 # Record-lock owners as the guest may see them: F_GETLK / F_OFD_GETLK's l_pid
 # and /proc/locks (sys_file.c, sys_procfs.c put_locks). Guest pids are host
@@ -4370,6 +4979,7 @@ fi
 # forwards the raw answer. The host rows need a locker on this side of the
 # emulator (tests/arm64emu/chroot/hostlock.c, built with the host compiler); without one the
 # guest-only rows still run.
+if want fixture/lockspid; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/lockspid.bin \
             tests/arm64emu/chroot/fixtures/lockspid.c 2>/dev/null; then
@@ -4399,6 +5009,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/lockspid"
     fi
 fi
+fi
 
 # A socket peer's pid as the guest may see it: SO_PEERCRED and SCM_CREDENTIALS
 # (sys_net.c), and a descriptor's async owner: F_GETOWN / F_GETOWN_EX
@@ -4411,6 +5022,7 @@ fi
 # forwards the raw answer. The host rows need a peer on this side of the
 # emulator (tests/arm64emu/chroot/hostsock.c, built with the host compiler); without one the
 # guest-only rows still run.
+if want fixture/peerpid; then
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/peerpid.bin \
             tests/arm64emu/chroot/fixtures/peerpid.c 2>/dev/null; then
@@ -4436,6 +5048,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/peerpid"
     fi
 fi
+fi
 
 
 # ---- faked net namespace: rtnetlink refusals become acks (sys_netlink.c).
@@ -4455,6 +5068,7 @@ fi
 # harness cannot probe which tier ran -- a guest being unable to tell them
 # apart is the whole design -- so both answers are accepted there and nowhere
 # else in the output. ----
+if want fixture/netns_ack; then
 if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/netns_ack.bin \
         tests/arm64emu/chroot/fixtures/netns_ack.c 2>/dev/null; then
     nl_common=$'empty=eagain\nself=own\npeer=kernel\nNO_NETNS\nunshare=1\nafter_netns=ack\nsrc=kernel\nquery=data\nwrdump=data\nready=ok\nframe=ok\nmmsg=data\nfault=efault\nsendfault=ok\naddrfault=ok\nzerolen=ok\nsplit=ok\nsplitack=ack\nwrack=ack\nwvack=ack\ndup=ok'
@@ -4498,6 +5112,7 @@ if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/netns_ack.bin \
 else
     skip_build "fixtures/netns_ack"
 fi
+fi
 
 # ---- /proc fidelity: guest-view magic links (root/cwd/exe/fd — root must not
 # escape to the host fs) and synthesized maps/cmdline/comm/mounts/mountinfo/
@@ -4506,6 +5121,7 @@ fi
 # ARM64EMU_PROCSTAT_FORCE_SYNTH and ARM64EMU_OVERFLOWID_FORCE_SYNTH exercise the
 # /proc/stat and /proc/sys/kernel/overflow{u,g}id fallbacks (on a normal Linux
 # host the readable real files would pass through instead). ----
+if want fixture/procfs_fidelity; then
 if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/procfs_fidelity.bin \
         tests/arm64emu/chroot/fixtures/procfs_fidelity.c 2>/dev/null; then
     PFROOT=$(mktemp -d)
@@ -4572,19 +5188,23 @@ overflowuid=65534 overflowgid=65534'
 else
     skip_build "fixtures/procfs_fidelity"
 fi
+fi
 
 # ---- Android seccomp-mimic: run the emulator under a SECCOMP_RET_TRAP
 # filter for the Android-8-blocked syscalls (tests/arm64emu/chroot/seccomp_wrap.c). The
 # SIGSYS net must convert a trapped forward into -ENOSYS: same differential
 # output for statx (fallback path), clean ENOSYS for the keyring family. ----
+if want seccomp-mimic; then
+again c/statx
 WRAP=build/tests/arm64emu/chroot/seccomp_wrap.bin
 wrap_ok=0
 # LP64 emulator builds only (matching the Android target): 32-bit glibc with
 # _TIME_BITS=64 issues statx internally during ld.so/libc startup, before
 # main() can arm the SIGSYS net — a CI-only artifact, Bionic never does that.
+# The probe runs the host's own `true` from PATH: Android 8 has no /bin.
 if [ -n "$HCC" ] && [ "$(od -An -j4 -N1 -tu1 "$EMU" | tr -d ' ')" = "2" ]; then
     if "$HCC" -O2 -o "$WRAP" tests/arm64emu/chroot/seccomp_wrap.c 2>/dev/null &&
-       "$WRAP" /bin/true 2>/dev/null; then
+       "$WRAP" "$(type -P true || echo /bin/true)" 2>/dev/null; then
         wrap_ok=1
     fi
 fi
@@ -4622,6 +5242,44 @@ if [ "$wrap_ok" = 1 ]; then
         fi
         fx_rm build/tests/arm64emu/chroot/fixtures/keyring_enosys.bin
     fi
+    # The uid and gid setters without --fake-id, the host's own and then
+    # refused as Android's app filter refuses them: the answers are a kernel's
+    # both times, where the second were ENOSYS (sys_proc.c, host_setid).
+    # Self-checking; the native tier's suite runs the same program (m9_androidnet.sh).
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/setid.bin \
+            tests/arm64emu/chroot/native/guests/setid.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        sid_want=$'setuid_self=0\nsetgid_self=0\nsetuid_other=-1 errno=1\nsetgid_other=-1 errno=1\nsetuid_invalid=-1 errno=22\nsetgid_invalid=-1 errno=22\nsetreuid_keep=0\nsetreuid_self=0\nsetregid_other=-1 errno=1\nsetresuid_self=0\nsetresuid_other=-1 errno=1\nsetresgid_keep=0\nsetresgid_other=-1 errno=1\nsetfsuid_self=1\nsetfsuid_other=1\nsetfsgid_other=1\nsetgroups_none=-1 errno=1\nids_kept=1\nthreads_setgid=0\nthreads_setuid=0\ndone'
+        for sid_w in "" "$WRAP"; do
+            lbl="setid: ${sid_w:+refused by the host, }a kernel's answers"
+            out=$(timeout -k 5 60 $sid_w "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/setid.bin 2>/dev/null)
+            case "$out" in
+            SKIP:*) skip=$((skip+1)); echo "SKIP $lbl (${out#SKIP: })" ;;
+            "$sid_want") pass=$((pass+1)); echo "PASS $lbl" ;;
+            *) fail=$((fail+1)); echo "FAIL $lbl"
+               diff <(echo "$sid_want") <(echo "$out") | head -8 | sed 's/^/     /' ;;
+            esac
+        done
+        fx_rm build/tests/arm64emu/chroot/fixtures/setid.bin
+    else
+        skip_build "native/guests/setid"
+    fi
+    # One of them while threads start: a refusal has to stay with the thread
+    # that asked, and killed the process when it did not (setidthreads.c).
+    if "$AGCC" -static -O2 -pthread -o build/tests/arm64emu/chroot/fixtures/setidthreads.bin \
+            tests/arm64emu/chroot/fixtures/setidthreads.c $ARM64EMU_TESTLIBS 2>/dev/null; then
+        for sid_w in "" "$WRAP"; do
+            lbl="setid: ${sid_w:+refused by the host, }while threads start"
+            out=$(timeout -k 5 60 $sid_w "$EMU" chroot / build/tests/arm64emu/chroot/fixtures/setidthreads.bin 2>/dev/null); rc=$?
+            if [ "$rc" = 0 ] && [ "$out" = "refused=0" ]; then
+                pass=$((pass+1)); echo "PASS $lbl"
+            else
+                fail=$((fail+1)); echo "FAIL $lbl (rc=$rc, out='$out')"
+            fi
+        done
+        fx_rm build/tests/arm64emu/chroot/fixtures/setidthreads.bin
+    else
+        skip_build "fixtures/setidthreads"
+    fi
     # A refusal that merely selects a fallback is no news: the one-call pin
     # walk's openat2, glibc's faccessat2 before faccessat, statx. A session
     # under the filter says it is filtered and nothing else -- an Android 8
@@ -4640,6 +5298,7 @@ if [ "$wrap_ok" = 1 ]; then
     fi
 else
     echo "SKIP seccomp-mimic (needs LP64 build, host cc, seccomp)"
+fi
 fi
 
 # ---- guest ptrace(2): tracer<->tracee syscall/signal stops, GETREGSET,
@@ -4662,6 +5321,7 @@ reap_bin() {   # reap_bin <path>: kill every process whose command line holds it
 ptout=$(mktemp)
 for pt in tests/arm64emu/chroot/ptrace/*.c; do
     [ -e "$pt" ] || continue
+    base=${pt##*/}; want "ptrace/${base%.c}" || continue
     ptbin="build/tests/arm64emu/chroot/ptrace/$(basename "$pt" .c).bin"
     # Same gate as the differential loop: what the emulator's own process must
     # be able to do for the test to mean anything (hostenv.sh).
@@ -4678,11 +5338,23 @@ for pt in tests/arm64emu/chroot/ptrace/*.c; do
     if ! "$AGCC" -static -O2 -o "$ptbin" "$pt" $ARM64EMU_TESTLIBS 2>/dev/null; then
         skip_build "$pt"; continue
     fi
+    # waitsel's pidfd waits once more as a host without waitid's P_PIDFD
+    # (the old-pidfd tier: see the C rows of that name).
+    # chldorder's once more with the SIGCHLD watcher held as it starts on each
+    # notice (the slow-watcher tier): a release then waits behind it every time,
+    # as it does on a loaded host now and then.
+    ptenvs=("") pttier=
+    case "$pt" in
+    */waitsel.c)   ptenvs+=("ARM64EMU_PIDFD_FORCE_OLD=1"); pttier="old-pidfd tier" ;;
+    */chldorder.c) ptenvs+=("ARM64EMU_SIGCHLD_WATCH_DELAY=5"); pttier="slow-watcher tier" ;;
+    esac
+    for ptenv in "${ptenvs[@]}"; do
     for eng in "" "--jit"; do
-        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}"
+        lbl="ptrace: $(basename "$pt" .c)${eng:+ (jit)}${ptenv:+ ($pttier)}"
+        [ -n "$ptenv" ] && [ -n "$eng" ] && continue   # the interpreter's alone
         # By its absolute path, which is what names this run's processes
         # and no other checkout's.
-        timeout -k 5 30 "$EMU" chroot $eng / "$PWD/$ptbin" > "$ptout" 2>/dev/null
+        env $ptenv timeout -k 5 30 "$EMU" chroot $eng / "$PWD/$ptbin" > "$ptout" 2>/dev/null
         rc=$?
         out=$(cat "$ptout")
         if [ "$out" = "OK" ] && [ "$rc" = 0 ]; then
@@ -4691,6 +5363,7 @@ for pt in tests/arm64emu/chroot/ptrace/*.c; do
             fail=$((fail+1)); echo "FAIL $lbl (rc=$rc, out='$out')"
             reap_bin "$PWD/$ptbin"
         fi
+    done
     done
     [ "$pt" = tests/arm64emu/chroot/ptrace/basic.c ] || fx_rm "$ptbin"
 done
@@ -4709,6 +5382,7 @@ rm -f "$ptout"
 # job-control signals, payload, si_errno and all.
 kltout=$(mktemp)
 for t in stopsig stopsig_detach jobctl mtjobctl listen killed_stop jcqueue; do
+    want "ptrace/${t}:known-layout" || continue
     pt=tests/arm64emu/chroot/ptrace/$t.c
     ptbin=build/tests/arm64emu/chroot/ptrace/$t.bin
     [ -e "$pt" ] || continue
@@ -4739,6 +5413,8 @@ rm -f "$kltout"
 # deadlock, so the emulator probes and drops to lower numbers instead.
 # ARM64EMU_SIGRT_MAX forces that tier on a host with no hole of its own: one ptrace
 # test for the kick, the timer test for the carriers.
+if want ptrace/basic:low-rt; then
+again ptrace/basic
 if [ -x build/tests/arm64emu/chroot/ptrace/basic.bin ]; then
     out=$(ARM64EMU_SIGRT_MAX=48 timeout -k 5 30 "$EMU" chroot / build/tests/arm64emu/chroot/ptrace/basic.bin 2>/dev/null); rc=$?
     if [ "$out" = "OK" ] && [ "$rc" = 0 ]; then
@@ -4750,6 +5426,9 @@ if [ -x build/tests/arm64emu/chroot/ptrace/basic.bin ]; then
 else
     skip_build "ptrace/basic(low-rt-tier)"
 fi
+fi
+if want c/timers:low-rt; then
+again c/timers
 TMBIN="build/tests/arm64emu/chroot/c/timers_static.bin"
 if [ -x "$TMBIN" ] && ! rec_have "$TMBIN"; then
     skip=$((skip+1)); echo "SKIP c/timers(low-rt-tier) (not in the test pack)"
@@ -4763,6 +5442,7 @@ elif [ -x "$TMBIN" ]; then
         diff <(echo "$out_q") <(echo "$out_e") | head -6 | sed 's/^/     /'
     fi
 fi
+fi
 
 # ---- the pending-signal queue's back-pressure gate ----
 # A signal caught for a guest that has blocked it waits in the emulator's own
@@ -4773,6 +5453,8 @@ fi
 # rest of the flood stays in the kernel's own queue -- in order, payloads
 # intact -- until a consumer opens it again. ARM64EMU_SIGQ_MAX pins the queue at its
 # floor, so every flood in this test has to go through that gate and back.
+if want c/sigqdepth:gate; then
+again c/sigqdepth
 SQBIN="build/tests/arm64emu/chroot/c/sigqdepth_static.bin"
 if [ -x "$SQBIN" ] && ! rec_have "$SQBIN"; then
     skip=$((skip+1)); echo "SKIP c/sigqdepth(gate-tier) (not in the test pack)"
@@ -4786,6 +5468,7 @@ elif [ -x "$SQBIN" ]; then
         diff <(echo "$out_q") <(echo "$out_e") | head -6 | sed 's/^/     /'
     fi
 fi
+fi
 
 # ---- the stale-tmpfs sweep must not follow a planted symlink ----
 # Backing directories for emulated tmpfs mounts live in a place anyone can
@@ -4794,6 +5477,7 @@ fi
 # of that directory, so a symlink parked under a dead pid's session name turned
 # it into a recursive delete of whatever it pointed at. Self-checking: there is
 # nothing here for an oracle to model.
+if want tmpfs-sweep; then
 sweep_base=
 for cand in /dev/shm "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-}" /data/local/tmp /tmp; do
     [ -n "$cand" ] && [ -w "$cand" ] && { sweep_base=$cand; break; }
@@ -4827,6 +5511,90 @@ else
         rm -rf "$canary"
     fi
 fi
+fi
+
+# ---- how long an emulated tmpfs lasts ----
+# Its files are in a directory of the host's (path.c, "how long a tmpfs lasts")
+# which is the session's until the last of its processes has gone, and goes with
+# it. Both used to hang on a number in the directory's name that was meant for
+# the first process's pid and was none: every start of a session took every
+# other one for over and deleted the files its guest was using, and no session
+# ever removed its own. The right pid would not do either, since a daemon that
+# outlives the first process still has the mount. So: a session with others
+# started beside it; one that two daemons live on in, begun before the mount
+# and after it; one that is killed, whose files the next start removes; and two
+# directories made by hand, the one with a lock nobody holds and the other, to
+# be left alone, with one that cannot be asked about here, being on a /dev that
+# is not ours (a container's that shares /dev/shm). Then the tier of a host
+# that has no such lock, where the first process stands for the session and the
+# directory waits for the next start. Self-checking.
+if want fixture/tmpfslife; then
+if [ -n "$AGCC" ]; then
+    if "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/tmpfslife.bin \
+            tests/arm64emu/chroot/fixtures/tmpfslife.c 2>/dev/null; then
+        tl=$(mktemp -d) tl_base=
+        for cand in /dev/shm "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-}" /data/local/tmp /tmp; do
+            [ -n "$cand" ] && [ -w "$cand" ] && { tl_base=$cand/arm64emu-tmpfs.$(id -u); break; }
+        done
+        tl_start() {   # tl_start MODE [VAR=VAL]: a session, up; its pids in $tl_pids
+            rm -rf "$tl/mnt" "$tl"/go*; mkdir "$tl/mnt"
+            env ${2:+"$2"} "$EMU" chroot --fake-id / \
+                "$PWD/build/tests/arm64emu/chroot/fixtures/tmpfslife.bin" "$tl" $1 > "$tl/out" 2>/dev/null &
+            tl_job=$!
+            for _ in $(seq 1500); do
+                grep -q '^up ' "$tl/out" && break
+                kill -0 "$tl_job" 2>/dev/null || break
+                sleep 0.02
+            done
+            tl_pids=$(sed -n 's/^up //p' "$tl/out")
+        }
+        # Another session: the sweep is made at its start, whatever it runs.
+        tl_other() { timeout -k 5 30 "$EMU" chroot / /nonexistent-sweep-probe >/dev/null 2>&1; }
+        tl_gone() {    # tl_gone PID: wait until it has ended
+            for _ in $(seq 1500); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.02; done
+        }
+        tl_said() { grep -v '^up ' "$tl/out" | paste -sd ';'; }
+        tl_left() {    # tl_left PID...: the directory of the session the first began
+            for d in "$tl_base.$1" "$tl_base.$1".*; do [ -e "$d" ] && { echo left; return; }; done
+            echo removed
+        }
+        tl_life() {    # tl_life [VAR=VAL]: beside another session, and at its end
+            tl_start "" ${1:+"$1"}
+            tl_other; : > "$tl/go"; wait "$tl_job"
+            echo "beside another: $(tl_said)"
+            echo "at its end: $(tl_left $tl_pids)"
+        }
+        got=$(tl_life
+            tl_start daemons; wait "$tl_job"; set -- $tl_pids
+            tl_other; : > "$tl/go.late"; tl_gone "${3:-0}"
+            tl_other; : > "$tl/go.early"; tl_gone "${2:-0}"
+            echo "its first process gone: $(tl_said)"
+            echo "at its end: $(tl_left $tl_pids)"
+            tl_start ""; kill -9 $tl_pids; wait "$tl_job"
+            echo "killed: $(tl_left $tl_pids)"
+            tl_other
+            echo "after the next start: $(tl_left $tl_pids)"
+            dev=$(stat -c %D /dev/zero)
+            mkdir "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0"
+            : > "$tl_base.1.7e57.$dev/f"; : > "$tl_base.1.7e57.${dev}0/f"
+            tl_other
+            for d in "$dev" "${dev}0"; do [ -e "$tl_base.1.7e57.$d/f" ] && echo left || echo removed; done |
+                paste -sd ' ' | sed 's/^/found: /'
+            rm -rf "$tl_base.1.7e57.$dev" "$tl_base.1.7e57.${dev}0" 2>/dev/null)
+        fixture_verdict tmpfslife \
+            $'beside another: kept\nat its end: removed\nits first process gone: late kept;early kept\nat its end: removed\nkilled: left\nafter the next start: removed\nfound: removed left' "$got"
+        got=$(tl_life ARM64EMU_TMPFS_FORCE_OLD=1
+            tl_other
+            echo "after the next start: $(tl_left $tl_pids)")
+        fixture_verdict "tmpfslife (old-kernel tier)" \
+            $'beside another: kept\nat its end: left\nafter the next start: removed' "$got"
+        rm -rf "$tl"
+        fx_rm build/tests/arm64emu/chroot/fixtures/tmpfslife.bin
+    else
+        skip_build "fixtures/tmpfslife"
+    fi
+fi
+fi
 
 # ---- AT_RANDOM: the guest libc's stack-canary seed ----
 # Self-checking: the value is random by construction, so there is nothing to
@@ -4834,6 +5602,7 @@ fi
 # back to a fixed pattern (i*41+7) whenever the host's getrandom(2) was missing
 # or filtered, which gave every guest on such a host the same canary. Both
 # entropy tiers are checked, the second forced onto the random devices.
+if want fixture/atrandom; then
 if [ ! -x build/tests/arm64emu/chroot/fixtures/atrandom.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o build/tests/arm64emu/chroot/fixtures/atrandom.bin \
         tests/arm64emu/chroot/fixtures/atrandom.c $ARM64EMU_TESTLIBS 2>/dev/null || true
@@ -4865,6 +5634,7 @@ if [ -x build/tests/arm64emu/chroot/fixtures/atrandom.bin ]; then
 else
     skip_build "fixtures/atrandom"
 fi
+fi
 
 # ---- differential instruction fuzzer (tests/arm64emu/chroot/fixtures/insnfuzz.c) ----
 # Two comparisons, because they have different oracles.
@@ -4882,6 +5652,7 @@ fi
 # decoder, so a guard missing from it changes architectural behaviour in two
 # engines while --no-predecode keeps the old one. --jit degrades to the
 # interpreter where no backend exists, which still leaves the check valid.
+if want insnfuzz; then
 if [ -n "$AGCC" ]; then
     ifb=build/tests/arm64emu/chroot/fixtures/insnfuzz.bin
     if "$AGCC" -static -O1 -o "$ifb" tests/arm64emu/chroot/fixtures/insnfuzz.c 2>/dev/null; then
@@ -4926,6 +5697,7 @@ if [ -n "$AGCC" ]; then
         skip_build "fixtures/insnfuzz"
     fi
 fi
+fi
 
 echo
 if [ "$skip" -gt 0 ]; then
@@ -4933,4 +5705,4 @@ if [ "$skip" -gt 0 ]; then
 else
     echo "== $pass passed, $fail failed =="
 fi
-exit $((fail > 0))
+want_done $((fail > 0))

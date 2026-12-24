@@ -208,6 +208,9 @@ int fdname_get(struct Machine *m, int fd, const char *host_target, char *canon_o
  * listing fd names so it can splice in virtual bind mount points. */
 int dirfd_guest_path(struct Machine *m, int dirfd, char *out) {
     char link[64], buf[PATH_MAX];
+    /* A directory the emulator serves in a host's place: its backing has no
+     * name, and the view's is the one (sys_procfs.c, procfs_fd_dirname). */
+    if (procfs_fd_dirname(m, dirfd, out)) return 0;
     snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
     ssize_t n = readlink(link, buf, sizeof buf - 1);
     if (n < 0) return -EBADF;
@@ -482,6 +485,9 @@ const char *proc_other_tail(const char *canon, s32 *pid) {
     snprintf(probe, sizeof probe, "/proc/%d/task/%.*s",
              (int)*pid, (int)(t - (tail + 5)), tail + 5);
     if (!access(probe, F_OK)) return t + 1;
+    /* A zombie the host hides has the one task, which is itself
+     * (sys_procfs.c, "a zombie the host hides"). */
+    if (strtol(tail + 5, NULL, 10) == *pid && proctab_zombie_hidden(*pid)) return t + 1;
     return tail;
 }
 
@@ -789,6 +795,19 @@ static int special_host_path(struct Machine *m, const char *canon, char *host_ou
             if (numeric && (proc_num_bad(canon + 6) ||
                             (pid != (long)getpid() && !proctab_has_task((s32)pid))))
                 return 0;
+            /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: the host hides a guest
+             * zombie, as a hidepid /proc before 4.10 does (proctab.c,
+             * task_hidden): everything under its /proc/<pid> is asked of a
+             * name the host does not have, /proc/0, and what the emulator
+             * serves for it in its place (sys_procfs.c) runs on any host. */
+            if (numeric && pid != (long)getpid() && proctab_hide_forced() &&
+                proctab_zombie((s32)pid)) {
+                const char *rest = canon + 6;
+                while (*rest >= '0' && *rest <= '9') rest++;
+                if (7 + strlen(rest) + 1 > PATH_MAX) return 0;
+                snprintf(host_out, PATH_MAX, "/proc/0%s", rest);
+                return 1;
+            }
         }
         strcpy(host_out, canon);   /* host /proc passthrough */
         return 1;
@@ -851,11 +870,15 @@ static int join_host(const char *host, const char *rem, char *out) {
 static struct BindTab {
     int n;
     unsigned nextseq;       /* stack position handed to the next mount */
+    int tmpfs;              /* a tmpfs was mounted: there is a directory to
+                             * remove at the session's end (below) */
     struct Bind e[BIND_MAX];
 } g_bindtab_fallback;
 static struct Bind *g_binds = g_bindtab_fallback.e;
 static int *g_nbinds = &g_bindtab_fallback.n;
 static unsigned *g_bindseq = &g_bindtab_fallback.nextseq;
+static int *g_tmpfs_made = &g_bindtab_fallback.tmpfs;   /* the session's, also
+                             * in a process with a table of its own */
 
 static int bind_snap(int i, const char *pfx, char *guest_out, char *host_out,
                      size_t *glen_out, unsigned *seq_out, unsigned *hroot_out);
@@ -868,6 +891,7 @@ void bindtab_init(void) {
     g_binds = t->e;
     g_nbinds = &t->n;
     g_bindseq = &t->nextseq;
+    g_tmpfs_made = &t->tmpfs;
 }
 
 /* A guest that asked for a mount namespace of its own (clone/unshare with
@@ -912,9 +936,10 @@ void bindtab_unshare(void) {
  * original reappearing on umount. bubblewrap builds its whole sandbox scaffold
  * in such a tmpfs, so this is what makes it (and flatpak-style helpers) run.
  *
- * The directories live under one per-invocation session directory, so a single
- * sweep at the end of the session removes them all; a session killed before it
- * could clean up is swept by the next invocation that finds its root pid gone.
+ * The directories live under one per-invocation session directory, which the
+ * session's last process removes, all of them at once; what a session killed
+ * before it could do that left behind is swept by the next invocation, which
+ * can tell that it is over ("how long a tmpfs lasts", below).
  * Backing store choice mirrors the IPC broker's fallback (proctab.c): real
  * tmpfs where the host has an ownerless one, app-writable dirs on Android. */
 static const char *tmpfs_base(void) {
@@ -957,6 +982,24 @@ int a64_anonfd(const char *name) {
     return fd;
 }
 
+/* ...and an anonymous DIRECTORY, for a view that is one (sys_procfs.c, "a
+ * zombie the host hides"): empty and unlinked, from the same writable-dir
+ * chain, so no name reaches it, nothing can be made in it, and while it is
+ * open its inode is no one else's -- which is how the view's table knows the
+ * descriptor for its own (pf_find_locked). There is no memfd of a directory. */
+int a64_anondir(void) {
+    const char *base = tmpfs_base();
+    if (!base) { errno = ENOENT; return -1; }
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/a64-dir.XXXXXX", base);
+    if (!mkdtemp(p)) return -1;
+    int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int e = errno;
+    rmdir(p);
+    errno = e;
+    return fd;
+}
+
 /* The memfd_create fallback tier's backing file (sys_misc.c): the plain
  * unlinked-file half of a64_anonfd, without the memfd attempt (the caller
  * only comes here once the host has answered ENOSYS or the tier is forced)
@@ -981,26 +1024,92 @@ int a64_mfdfile(int cloexec) {
     return fd;
 }
 
-/* "arm64emu-tmpfs.<uid>.<root pid>": the root pid (high half of the session
- * nonce, seeded in main and fork-inherited) both scopes the directory to this
- * invocation and lets a later run test whether it is still alive. The bare
- * name is kept separate from the base directory because both cleanup paths
- * work relative to an open fd on that base, never by path. */
-static int tmpfs_session_name(const struct Machine *m, char *out, size_t cap) {
-    int n = snprintf(out, cap, "arm64emu-tmpfs.%u.%u",
-                     (unsigned)getuid(), (unsigned)(m->shm_session >> 32));
-    return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+/* How long a tmpfs lasts: as long as the mount table that shows it, which is
+ * until the last process of the session is gone. The first one's death says
+ * nothing -- a daemon outlives it and goes on using the mount -- and no process
+ * can keep count of the others, since a SIGKILL takes one away without a word.
+ * The kernel can: all the processes of a session hold one lock between them,
+ * which the first takes before it forks (tmpfs_session_lock).
+ *
+ * It is a lock on one byte of /dev/zero, at an offset of the session's own, and
+ * belongs to the open file rather than to a process (F_OFD_SETLK). What keeps
+ * the file open is a mapping of it, not a descriptor, which would sit in the
+ * guest's own table. A fork copies the mapping, a guest's execve leaves it
+ * alone, and the lock is gone when the last process is, however it went.
+ * Anybody can ask whether a session's byte is locked: a process on its way out,
+ * to learn whether it was the last (tmpfs_session_leave), and the start of
+ * another session, about every directory it finds (tmpfs_sweep_stale).
+ *
+ * The directory's name says what to ask:
+ *
+ *   arm64emu-tmpfs.<uid>.<root pid>.<offset>.<device /dev/zero is on>
+ *
+ * the last two in hex. The device is there for containers that share a /dev/shm
+ * and have device files of their own: neither can see the other's locks, so
+ * neither may take them for free. A session that gets no such lock -- a kernel
+ * before 3.15 has none -- is "arm64emu-tmpfs.<uid>.<root pid>" and is judged by
+ * its first process alone. None of its processes can tell that it is the last,
+ * so its directory is left for the next start. */
+#ifndef F_OFD_GETLK
+#define F_OFD_GETLK 36
+#define F_OFD_SETLK 37
+#endif
+
+static struct {
+    char name[80];        /* the session directory's */
+    void *lock;           /* the mapping that keeps the lock */
+    u64 at, dev;          /* the byte it is on, 0 if there is none; the device */
+} g_tmpfs;
+
+/* Is byte `at` of /dev/zero locked? 1 or 0, or -1 when that cannot be told:
+ * the /dev/zero here is not the one on `dev`, or its locks cannot be asked. */
+static int tmpfs_lock_held(u64 at, u64 dev) {
+    int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC), r = -1;
+    if (fd < 0) return -1;
+    struct stat st;
+    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+                        .l_start = (off_t)at, .l_len = 1 };
+    if (fstat(fd, &st) == 0 && (u64)st.st_dev == dev &&
+        fcntl(fd, F_OFD_GETLK, &fl) == 0)
+        r = fl.l_type != F_UNLCK;
+    close(fd);
+    return r;
 }
 
-/* "<base>/<session name>", for the callers that still need the full path. */
-static int tmpfs_session_path(const struct Machine *m, char *out) {
-    const char *base = tmpfs_base();
-    if (!base) return -EACCES;
-    char name[64];
-    int r = tmpfs_session_name(m, name, sizeof name);
-    if (r < 0) return r;
-    int n = snprintf(out, PATH_MAX, "%s/%s", base, name);
-    return (n > 0 && n < PATH_MAX) ? 0 : -ENAMETOOLONG;
+/* Take the session's lock, in its first process and before there is a second
+ * (main): the others come by it by being forked. Only a session with fake ids
+ * can mount anything, so only one that has them takes it. */
+void tmpfs_session_lock(struct Machine *m) {
+    unsigned uid = (unsigned)getuid(), pid = (unsigned)getpid();
+    snprintf(g_tmpfs.name, sizeof g_tmpfs.name, "arm64emu-tmpfs.%u.%u", uid, pid);
+    if (!m->fake_id || getenv("ARM64EMU_TMPFS_FORCE_OLD")) return;
+    int fd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    u64 at = m->shm_session & (~0ull >> 2);   /* the session's nonce, as an off_t */
+    struct stat st;
+    struct flock fl = { .l_type = F_RDLCK, .l_whence = SEEK_SET,
+                        .l_start = (off_t)at, .l_len = 1 };
+    void *p = MAP_FAILED;
+    if (at && fstat(fd, &st) == 0 && fcntl(fd, F_OFD_SETLK, &fl) == 0)
+        p = mmap(NULL, 1, PROT_NONE, MAP_PRIVATE, fd, 0);   /* a shared one is
+                                          * of a file made for it, not of this */
+    close(fd);
+    if (p == MAP_FAILED) return;
+    /* Asked, not assumed: a host that is an emulator itself may map a file and
+     * not keep it open for that. */
+    if (tmpfs_lock_held(at, (u64)st.st_dev) != 1) { munmap(p, 1); return; }
+    g_tmpfs.lock = p;
+    g_tmpfs.at = at;
+    g_tmpfs.dev = (u64)st.st_dev;
+    snprintf(g_tmpfs.name, sizeof g_tmpfs.name, "arm64emu-tmpfs.%u.%u.%llx.%llx",
+             uid, pid, (unsigned long long)at, (unsigned long long)st.st_dev);
+}
+
+/* A process of ours that is no guest and may outlive them all (proctab.c's
+ * broker) does not count. */
+void tmpfs_session_forget(void) {
+    if (g_tmpfs.lock) munmap(g_tmpfs.lock, 1);
+    g_tmpfs.lock = NULL;
 }
 
 /* Recursively delete the entry `name` inside the already-open directory
@@ -1046,10 +1155,13 @@ static void rm_rf_at(int dirfd, const char *name, int depth) {
 }
 
 /* Fresh empty directory to back one tmpfs mount. */
-int tmpfs_dir_new(struct Machine *m, char *host_out) {
+int tmpfs_dir_new(char *host_out) {
     char sess[PATH_MAX];
-    int r = tmpfs_session_path(m, sess);
-    if (r < 0) return r;
+    const char *base = tmpfs_base();
+    if (!base) return -EACCES;
+    int r = snprintf(sess, sizeof sess, "%s/%s", base, g_tmpfs.name);
+    if (r <= 0 || r >= PATH_MAX) return -ENAMETOOLONG;
+    __atomic_store_n(g_tmpfs_made, 1, __ATOMIC_SEQ_CST);
     if (mkdir(sess, 0700) != 0 && errno != EEXIST) return -errno;
     /* EEXIST is the ordinary case -- a sibling process of this session got
      * here first -- but the base is world-writable, so "it exists" is not
@@ -1087,28 +1199,48 @@ int tmpfs_dir_new(struct Machine *m, char *host_out) {
     return -ENOSPC;
 }
 
-/* Remove this invocation's tmpfs directories. Called from the exit paths of the
- * session's root process only -- the one whose pid names the directory -- so a
- * sandbox that outlives a child keeps its mounts. */
-void tmpfs_session_cleanup(struct Machine *m) {
-    if ((u32)getpid() != (u32)(m->shm_session >> 32)) return;
+/* The last thing a process does before it ends: let go of the session's lock
+ * and, if nobody else has it, remove the session's directory.
+ *
+ * No child may come of this process any more. A sibling thread's fork would
+ * make one that does not hold the lock, and it may do so after this has found
+ * that nobody does. So the window opened here (machine.h), which a fork waits
+ * for, is never closed; and since the thread that waits has every lock of the
+ * emulator's by then, nothing that takes one may come after this. */
+void tmpfs_session_leave(void) {
+    if (!g_tmpfs.at || !__atomic_load_n(g_tmpfs_made, __ATOMIC_SEQ_CST)) return;
+    fdwin_enter();
+    void *lock = __atomic_exchange_n(&g_tmpfs.lock, NULL, __ATOMIC_ACQ_REL);
+    while (!lock) pause();   /* a sibling is ending the process, and is at it */
+    munmap(lock, 1);
+    if (tmpfs_lock_held(g_tmpfs.at, g_tmpfs.dev) != 0) return;
     const char *base = tmpfs_base();
-    if (!base) return;
-    char name[64];
-    if (tmpfs_session_name(m, name, sizeof name) < 0) return;
-    fdwin_enter();   /* the walk's descriptors are ours, and it is short (machine.h) */
-    int bfd = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (bfd >= 0) {
-        rm_rf_at(bfd, name, 0);
-        close(bfd);
-    }
-    fdwin_leave();
+    int bfd = base ? open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    if (bfd < 0) return;
+    rm_rf_at(bfd, g_tmpfs.name, 0);
+    close(bfd);
 }
 
-/* Sweep session directories left behind by invocations that died without
- * cleaning up (SIGKILL, emulator crash). A pid that has been reused by a live
- * process is left alone: the cost is one stale tree, the alternative is
- * deleting a running session's mounts. */
+/* Is the session over whose directory is named "arm64emu-tmpfs.<uid>." and
+ * then `s`? Only a yes that is certain is one: the cost of a wrong no is a
+ * stale tree, that of a wrong yes a running session's files. */
+static int tmpfs_session_over(const char *s) {
+    unsigned long long at, dev;
+    int end = 0;
+    if (sscanf(s, "%*u.%llx.%llx%n", &at, &dev, &end) == 2 && !s[end])
+        return tmpfs_lock_held(at, dev) == 0;
+    /* A pid and nothing more: a session without a lock. (Or one of an older
+     * version, whose number was meant for a pid and was none: no process has
+     * it.) A pid that a live process has by now is left alone. */
+    char *e;
+    unsigned long pid = strtoul(s, &e, 10);
+    if (e == s || *e || !pid || pid > INT_MAX || pid == (unsigned long)getpid())
+        return 0;
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+/* Sweep the directories of sessions that ended without removing them: killed
+ * to the last process, crashed, or without a lock to tell which was the last. */
 void tmpfs_sweep_stale(void) {
     const char *base = tmpfs_base();
     if (!base) return;
@@ -1117,18 +1249,10 @@ void tmpfs_sweep_stale(void) {
     char pre[64];
     int pl = snprintf(pre, sizeof pre, "arm64emu-tmpfs.%u.", (unsigned)getuid());
     struct dirent *de;
-    while ((de = readdir(d))) {
-        if (pl <= 0 || strncmp(de->d_name, pre, (size_t)pl)) continue;
-        const char *ps = de->d_name + pl;
-        long pid = 0;
-        for (const char *p = ps; *p; p++) {
-            if (*p < '0' || *p > '9') { pid = 0; break; }
-            pid = pid * 10 + (*p - '0');
-        }
-        if (pid <= 0 || pid == (long)getpid()) continue;
-        if (kill((pid_t)pid, 0) == 0 || errno != ESRCH) continue;   /* still alive */
-        rm_rf_at(dirfd(d), de->d_name, 0);
-    }
+    while ((de = readdir(d)))
+        if (pl > 0 && !strncmp(de->d_name, pre, (size_t)pl) &&
+            tmpfs_session_over(de->d_name + pl))
+            rm_rf_at(dirfd(d), de->d_name, 0);
     closedir(d);
 }
 
@@ -1243,6 +1367,16 @@ static int bind_match(struct Machine *m, const char *canon, char *host_out,
 
 int bind_slot_of_canon(const char *canon) {
     return bind_best(canon, NULL, NULL, NULL);
+}
+
+int path_mount_point(struct Machine *m, const char *canon, char *dir) {
+    size_t gl;
+    if (!canon[0] || !canon[1] || bind_best(canon, NULL, &gl, NULL) < 0 || canon[gl])
+        return 0;
+    char up[PATH_MAX];
+    strcpy(up, canon);
+    canon_pop(up);
+    return canon_to_host(m, up, dir, NULL, NULL) == 0;
 }
 
 /* Reverse of bind_match: a host path back to its guest view. See machine.h. */
@@ -1473,14 +1607,16 @@ static int path_wants_dir(const char *s) {
  * the parent, which must be there (ENOENT) and be a directory (ENOTDIR)
  * whatever the call -- mkdir("nope/.") makes nothing -- and the rules for a
  * name written with a trailing slash do not apply. The root itself ("/",
- * "//") is no name either, and is no "." (path_root_last). */
+ * "//") is no name either, and is no "." (path_root_last). 1 for ".", which
+ * is looked up in the directory it names, 2 for "..", which has left one. */
 static int path_last_dot(const char *s) {
     size_t n = strlen(s);
     while (n && s[n - 1] == '/') n--;
     if (!n) return 0;
     size_t b = n;
     while (b && s[b - 1] != '/') b--;
-    return (n - b == 1 && s[b] == '.') || (n - b == 2 && s[b] == '.' && s[b + 1] == '.');
+    if (s[b] != '.') return 0;
+    return n - b == 1 ? 1 : n - b == 2 && s[b + 1] == '.' ? 2 : 0;
 }
 
 static int path_root_last(const char *s) {
@@ -1619,6 +1755,39 @@ static int host_stat(const struct Machine *m, const char *host, struct stat *st)
     fdwin_leave();
     errno = e;
     return r;
+}
+
+/* May the walk go on from the directory at host path `host`, which is what a
+ * kernel settles (link_path_walk's may_lookup) before it looks at any name in
+ * it, "." and ".." included? 0, or -errno: it is not there, it is no
+ * directory, or it may not be searched. The name asked for is "<host>/.",
+ * which takes all three and nothing more of it -- a stat would be told of a
+ * directory that cannot be entered, and refused by an SELinux policy that
+ * lets one be walked through.
+ *
+ * Root searches any directory. The host does not know the guest's fake root
+ * for one, so its EACCES stands only where the directory itself could not be
+ * reached: what lies in it the host refuses the guest anyhow, and what ".."
+ * leads to need not be. */
+static int dir_passable(const struct Machine *m, const char *host) {
+    char p[PATH_MAX + 2];
+    size_t n = strlen(host);
+    memcpy(p, host, n);
+    strcpy(p + n, n && host[n - 1] == '/' ? "." : "/.");
+    const char *rest = held_rest(m, p);
+    int r;
+    if (rest) {
+        fdwin_enter();
+        int rfd = __atomic_load_n(&g_rootfd, __ATOMIC_ACQUIRE);
+        r = (rfd >= 0 ? faccessat(rfd, rest, F_OK, 0) : access(p, F_OK)) < 0 ? -errno : 0;
+        fdwin_leave();
+    } else {
+        r = access(p, F_OK) < 0 ? -errno : 0;
+    }
+    if (r != -EACCES || !fake_root(m)) return r;
+    struct stat st;
+    if (host_stat(m, host, &st) != 0) return -errno;
+    return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
 }
 
 /* ---- symlink-safe pinning ------------------------------------------------
@@ -1815,8 +1984,7 @@ static int pin_root(struct Machine *m, PathPin *p) {
     if (fd < 0) return rfd >= 0 ? -e : 0;   /* none held: named whole, as before */
     p->dfd = fd;
     p->lowfd = fd;
-    strcpy(p->base, ".");
-    p->name = p->base;
+    p->name = ".";
     p->pinned = 1;
     return 0;
 }
@@ -1831,7 +1999,6 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
     p->pinned = 0;
     p->lowfd = -1;
     p->l2s_ro = 0;
-    p->base[0] = 0;
     if (host != p->host) {
         if (strlen(host) + 1 > sizeof p->host) return -ENAMETOOLONG;
         strcpy(p->host, host);
@@ -1846,15 +2013,12 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
      * pinned is refused rather than named by a path the host would re-resolve. */
     const char *slash = strrchr(canon, '/');
     if (!slash || !slash[1]) return pin_root(m, p);   /* the root itself */
-    if (strlen(slash + 1) + 1 > sizeof p->base) return -ENAMETOOLONG;
     /* The unlinked cwd itself ("." from inside it, path_walk): the one
      * directory whose name reaches nothing, and whose inode the host's own
      * cwd still is -- so the host's AT_FDCWD is the pin. */
     if (!strcmp(host, ".")) {
         p->dfd = AT_FDCWD;
-        strcpy(p->base, ".");
-        p->name = p->base;
-        p->pinned = 1;
+        p->pinned = 1;                      /* `name` is `host`, the "." */
         return 0;
     }
 
@@ -1886,8 +2050,7 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
     fdwin_leave();
     if (dfd < 0) return dfd;
     p->dfd = dfd;
-    strcpy(p->base, slash + 1);
-    p->name = p->base;
+    p->name = strrchr(p->host, '/') + 1;        /* `joined`'s last, as compared */
     p->pinned = 1;
     return 0;
 }
@@ -2424,7 +2587,7 @@ int path_pin_spell(const PathPin *p, char *out) {
         strcpy(out, p->host);
         return 0;
     }
-    int n = snprintf(out, PATH_MAX, "/proc/self/fd/%d/%s", p->dfd, p->base);
+    int n = snprintf(out, PATH_MAX, "/proc/self/fd/%d/%s", p->dfd, p->name);
     return (n > 0 && n < PATH_MAX) ? 0 : -ENAMETOOLONG;
 }
 
@@ -2436,7 +2599,7 @@ int path_pin_spell(const PathPin *p, char *out) {
 int path_pin_final(const PathPin *p) {
     fdwin_enter();
     int fd = p->pinned
-        ? openat(p->dfd, p->base, O_PATH | O_NOFOLLOW | O_CLOEXEC)
+        ? openat(p->dfd, p->name, O_PATH | O_NOFOLLOW | O_CLOEXEC)
         : open(p->host, O_PATH | O_CLOEXEC);
     int e = errno;
     fdheld_add(fd);
@@ -2566,20 +2729,19 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
                 if (fast) { *fast = 0; return 0; }
                 /* ".." is not a lexical erasure: link_path_walk steps INTO the
                  * component before it climbs back out, so the component has
-                 * to be there, and has to be a directory -- stat("/nope/..")
-                 * is ENOENT and stat("/etc/passwd/..") is ENOTDIR, where the
-                 * fold used to answer 0 for both and open("/nope/../etc/
-                 * passwd") succeeded. Asked of the component's own host path
-                 * (a symlink there has been spliced away by now, so this is
-                 * the thing itself); the trusted prefix is exempt, being the
-                 * directory the walk started in. */
-                if (depth > trusted) {
-                    r = canon_to_host(m, canon, hostbuf, NULL, NULL);
-                    if (r < 0) return r;
-                    struct stat dst;
-                    if (host_stat(m, hostbuf, &dst) != 0) return -errno;
-                    if (!S_ISDIR(dst.st_mode)) return -ENOTDIR;
-                }
+                 * to be there, has to be a directory and has to be one that
+                 * may be searched -- stat("/nope/..") is ENOENT,
+                 * stat("/etc/passwd/..") is ENOTDIR, where the fold used to
+                 * answer 0 for both and open("/nope/../etc/passwd")
+                 * succeeded, and "private/.." is EACCES, where a stat of the
+                 * component said it was there. Asked of the component's own
+                 * host path (a symlink there has been spliced away by now, so
+                 * this is the thing itself). The trusted prefix, being the
+                 * directory the walk started in, is asked only whether it may
+                 * be searched. */
+                r = canon_to_host(m, canon, hostbuf, NULL, NULL);
+                if (r == 0) r = dir_passable(m, hostbuf);
+                if (r < 0 && (depth > trusted || r == -EACCES)) return r;
                 canon_pop(canon);                        /* clamp at chroot root */
                 if (--depth < trusted) trusted = depth;
             }
@@ -2597,9 +2759,11 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
 
         /* Follow symlinks (last component only if the caller wants it). A
          * trailing slash overrides that: the kernel follows a final symlink
-         * regardless, because the slash demands a directory to enter. */
+         * regardless, because the slash demands a directory to enter -- but
+         * for a name to be made, which is not entered. */
         if (last && (flags & PATH_NOFOLLOW_LAST) &&
             (!want_dir || (flags & PATH_CREATE_NAME))) continue;
+        if (last && (flags & PATH_CREATING) && slash_last) continue;
         char tgt[PATH_MAX];
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
@@ -2683,6 +2847,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         strcpy(rest, newrest);
         want_dir = path_wants_dir(rest);   /* the link may end in a slash too */
         dot_last = path_last_dot(rest);    /* ...or in a "." */
+        slash_last = rest[0] && rest[strlen(rest) - 1] == '/' && !dot_last &&
+                     !path_root_last(rest);
         p = rest;
         canon_pop(canon);                 /* the link itself is replaced */
         if (--depth < trusted) trusted = depth;
@@ -2709,11 +2875,24 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !((flags & PATH_CREATE_NAME) && slash_last)) {
         struct stat st;
-        if ((flags & PATH_CREATING) && slash_last) return -EISDIR;
-        if (host_stat(m, host_out, &st) == 0) {
+        if ((flags & PATH_CREATING) && slash_last) {
+            /* Refused once the directory the name is in is found. */
+            char dir[PATH_MAX];
+            const char *cut = strrchr(host_out, '/');
+            if (!cut) return -EISDIR;
+            size_t dl = cut == host_out ? 1 : (size_t)(cut - host_out);
+            memcpy(dir, host_out, dl);
+            dir[dl] = 0;
+            r = dir_passable(m, dir);
+            return r < 0 ? r : -EISDIR;
+        }
+        if (dot_last == 1) {             /* looked up in the directory it is */
+            r = dir_passable(m, host_out);
+            if (r < 0) return r;
+        } else if (host_stat(m, host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
         } else if (dot_last) {
-            return -errno;   /* the directory a final "." or ".." is looked up in */
+            return -errno;               /* where a final ".." came out */
         } else if (flags & PATH_CREATING) {
             /* Nothing there and the caller would create it: a trailing slash
              * names a directory, and creating one is not open(2)'s job. */

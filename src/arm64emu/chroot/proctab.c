@@ -43,6 +43,7 @@
  * shared backing such stale slots accumulate, so a full-table register reclaims
  * slots whose process is gone before giving up — resetting the seqlock as it
  * does, since the dead owner may have been killed mid-write and left it odd. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -54,6 +55,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -139,6 +141,22 @@ struct ProcEnt {
      * before which the host's own fields are exact. */
     s64 cutime_us, cstime_us;
     u8  ctime_net;
+
+    /* What a zombie is told by where the host's /proc no longer tells it
+     * (proctab_zombie_hidden, sys_procfs.c "a zombie the host hides"): its
+     * comm -- the main thread's, as /proc/<pid> names a process -- its parent
+     * and the CPU time it used. Seeded into a fork child's reservation by its
+     * parent (the comm the forking thread has, the parent the fork gives it),
+     * then the owner's: the comm at every exec and every PR_SET_NAME of its
+     * main thread, and all of them once more as it exits, which is when a
+     * write to /proc/<pid>/comm, a reparenting and the time it ran are known.
+     * One killed outright keeps what it had. Words stored and loaded atomically;
+     * a reader racing a rename may read half of each name, as the kernel's
+     * own unlocked comm reads can. */
+    u64 comm[2];                 /* 15 bytes and a NUL */
+    s32 zppid;
+    u32 zpad;
+    u64 zutime_us, zstime_us;
 
     /* personality(2) of the owner's threads, for another process reading
      * /proc/<pid>/personality or /proc/<pid>/task/<tid>/personality
@@ -362,17 +380,62 @@ struct SunName {
 };
 static struct SunName *g_names;
 
+/* F_SEAL_FUTURE_WRITE where the host kernel has none (before 5.1: a Galaxy
+ * S7's 3.18, a Pixel 5's 4.19). A seal is the inode's: it holds for every
+ * descriptor of the memfd in every process, whichever process sealed it, so
+ * the record has to be the registry's -- the memfds sealed so, by (dev, ino),
+ * in a table of the same mapping past the names, which the write family,
+ * fallocate and mmap ask about a kernel memfd once anything is in it
+ * (sys_misc.c, mfd_fw_sealed). Found by a hash of the inode: the entry it
+ * gives or one of the MFW_PROBE - 1 after it. An entry is claimed (ino ~0),
+ * filled, then given its inode (release), so a reader that matched an inode
+ * reads a dev that goes with it.
+ *
+ * Nothing holds the memfd for its entry -- no descriptor of the broker's
+ * pins it, which is what kept the memfd tier's own seal registry from ever
+ * letting an entry go -- so an entry can outlive its memfd. That is harmless
+ * while it lasts: a shmem inode number comes from the kernel's get_next_ino,
+ * a counter that would have to go round all 32 bits before a new memfd could
+ * take the number. And it is reclaimed when the room is wanted: a window with
+ * no free entry is swept (fw_sweep) of every entry whose memfd no process of
+ * the registry has a descriptor for -- a memfd with none can never be written
+ * through a descriptor again, and a mapping of it keeps the writability it
+ * was made with. An entry made after the sweep began is left alone, since
+ * its process may not have been looked at since, and a process whose
+ * descriptors cannot be looked at keeps every entry. A memfd that is only in
+ * flight -- sent over a socket by a sender that has closed it, not yet
+ * received -- is in no process's table, and loses its seal to a sweep that
+ * falls in that window; one sweep needs a full window of live entries. */
+#define MFW_SLOTS 2048
+#define MFW_PROBE 64
+#define MFW_FILLING (~0ULL)
+struct MfwEnt {
+    u64 ino;                         /* 0 = free, MFW_FILLING while claimed */
+    u64 dev;
+    u64 seq;                         /* when it was made (MfwTab.seq) */
+};
+struct MfwTab {
+    u32 used;                        /* entries holding an inode: 0 asks nothing */
+    u32 pad;
+    u64 seq;                         /* entries ever made */
+    struct MfwEnt e[MFW_SLOTS];
+};
+static struct MfwTab *g_fw;
+static struct MfwTab g_fw_local;     /* no mapping at all: this process's own */
+
 #define PROCTAB_SIZE (sizeof(struct ProcEnt) * PROCTAB_MAX + sizeof(struct ProcGrave) + \
                       sizeof(struct SigBlk) * SIGBLK_SLOTS + \
-                      sizeof(struct SunName) * SUN_NAMES)
+                      sizeof(struct SunName) * SUN_NAMES + sizeof(struct MfwTab))
 _Static_assert(sizeof(struct ProcEnt) % 8 == 0 && sizeof(struct ProcGrave) % 8 == 0,
                "the blocked sets are 8-byte atomics");
 _Static_assert(sizeof(struct SigBlk) % 8 == 0 && sizeof(struct SunName) % 4 == 0,
                "the names' words are aligned past the blocked sets");
+_Static_assert((sizeof(struct SunName) * SUN_NAMES) % 8 == 0 && sizeof(struct MfwTab) % 8 == 0,
+               "the future-write seals are 8-byte atomics past the names");
 
 /* The table's layout, as a version both of its shared backings are named by
  * (proctab_open_shared, broker_addr): the history is at the first. */
-#define PROCTAB_LAYOUT "21"
+#define PROCTAB_LAYOUT "23"
 
 static void tab_adopt(void *p) {
     g_tab = p;
@@ -380,6 +443,7 @@ static void tab_adopt(void *p) {
     g_grave = (struct ProcGrave *)(g_tab + PROCTAB_MAX);
     g_sigblk = (struct SigBlk *)(void *)(g_grave + 1);
     g_names = (struct SunName *)(void *)(g_sigblk + SIGBLK_SLOTS);
+    g_fw = (struct MfwTab *)(void *)(g_names + SUN_NAMES);
 }
 
 /* How many slots a search for a pid has to look at: all ever used. A slot
@@ -523,7 +587,9 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * v16 the signal of its host stop; v17 its blocked set, and the other
      * threads' past the graves; v18 the number of its held rootfs; v19 its
      * bindings' directories; v20 the names they were bound as, past the
-     * blocked sets; v21 its image generation.) */
+     * blocked sets; v21 its image generation; v22 its comm, parent and CPU
+     * time, for a zombie the host hides; v23 the future-write seals of
+     * memfds on a host that has none, past the names.) */
     snprintf(path, sizeof path, "%s/arm64emu-proctab.v" PROCTAB_LAYOUT ".%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
@@ -2771,8 +2837,15 @@ static void proctab_spawn_broker(struct sockaddr_un *a, socklen_t al, size_t siz
      * far more places than the guest's fork(2) -- and every one of them must be
      * holding no emulator lock (machine.h, "fork safety"). shmat/shmdt drop
      * as_lock before their broker calls for exactly this reason. */
+    /* ...and with the rest of the thread group held first, as for the
+     * guest's own fork (sys_proc.c, "a fork with its siblings held"): the
+     * daemon inherits whatever of the libc's a sibling held as surely as a
+     * guest's child does. A fork that is not to be made -- the group is
+     * being dismantled, or dying -- is not: the caller finds no broker. */
+    if (fork_quiesce(&g_machine) < 0) return;
     emu_fork_check("the System V IPC broker spawn");
     pid_t p = fork();
+    if (p != 0) fork_unquiesce(&g_machine);
     if (p < 0) return;
     if (p > 0) {
         /* Reap the middle child -- through EINTR, or a signal landing here
@@ -2785,6 +2858,8 @@ static void proctab_spawn_broker(struct sockaddr_un *a, socklen_t al, size_t siz
         return;
     }
     /* middle child */
+    tmpfs_session_forget();   /* the daemon outlives the session, and must not
+                               * pass for a process of it (path.c) */
     setsid();
     p = fork();
     if (p != 0) _exit(0);   /* middle exits (or fork failed): grandchild detaches */
@@ -2902,6 +2977,21 @@ static struct ProcEnt *g_mem_ent;
  * somewhere its parent can write to) would otherwise have to guess how long to
  * wait, or race the parent for a free slot and end up with two. Returns a slot
  * index, or -1 when the table is full (callers fall back to searching). */
+/* The calling thread's comm, as two words for a slot (PR_GET_NAME: 16
+ * bytes, NUL-terminated). */
+static void comm_words(u64 w[2]) {
+    char name[17];
+    memset(name, 0, sizeof name);
+    if (prctl(PR_GET_NAME, name) != 0) name[0] = 0;
+    name[15] = 0;
+    memcpy(w, name, 16);
+}
+
+static void comm_store(struct ProcEnt *e, const u64 w[2]) {
+    __atomic_store_n(&e->comm[0], w[0], __ATOMIC_RELAXED);
+    __atomic_store_n(&e->comm[1], w[1], __ATOMIC_RELEASE);
+}
+
 int proctab_reserve(void) {
     if (!g_tab) return -1;
     /* The first slot that is free -- or that an exited process left whose
@@ -2945,6 +3035,16 @@ int proctab_reserve(void) {
         __atomic_store_n(&e->pers_main, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->pers_base, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELAXED);
+        /* The child's comm is the forking thread's, and its parent us: a
+         * CLONE_PARENT is not given a forked child (sys_proc.c). */
+        {
+            u64 w[2];
+            comm_words(w);
+            comm_store(e, w);
+        }
+        __atomic_store_n(&e->zppid, (s32)getpid(), __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
         jc_clear(e);
         carry_clear(e);
         slot_used(i);
@@ -3088,6 +3188,18 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
      * child, the ids it forked with -- which a reservation already holds,
      * and which the child may have changed since it began to run. */
     if (pid == (s32)getpid() || !reserved) {
+        /* Ours: the comm the exec is about to set is published after it
+         * (proctab_comm_publish), the parent stands. A child registered
+         * without a reservation: the forking thread's, and us. */
+        u64 w[2];
+        comm_words(w);
+        comm_store(e, w);
+        __atomic_store_n(&e->zppid, pid == (s32)getpid() ? (s32)getppid() : (s32)getpid(),
+                         __ATOMIC_RELAXED);
+        if (pid != (s32)getpid() || claimed) {
+            __atomic_store_n(&e->zutime_us, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->zstime_us, 0, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&e->ruid, own_ruid(), __ATOMIC_RELEASE);
         __atomic_store_n(&e->kid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&e->chldact, sig_chldact_bits(), __ATOMIC_RELEASE);
@@ -3196,6 +3308,35 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
     }
 }
 
+/* What the zombie we are about to be will be told by, where the host hides
+ * it (sys_procfs.c, "a zombie the host hides"): the main thread's comm as it
+ * stands -- /proc/self/comm, which a write through /proc may have changed
+ * since a PR_SET_NAME -- the parent we have now, and the CPU time we used. */
+static void zombie_final(struct ProcEnt *e) {
+    char name[32];
+    memset(name, 0, sizeof name);
+    fdwin_enter();   /* a descriptor of our own, briefly (machine.h) */
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, name, sizeof name - 1) : -1;
+    if (fd >= 0) close(fd);
+    fdwin_leave();
+    if (n > 0) {
+        if (name[n - 1] == '\n') name[n - 1] = 0;
+        name[15] = 0;
+        u64 w[2];
+        memcpy(w, name, 16);
+        comm_store(e, w);
+    }
+    __atomic_store_n(&e->zppid, (s32)getppid(), __ATOMIC_RELAXED);
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        __atomic_store_n(&e->zutime_us, (u64)ru.ru_utime.tv_sec * 1000000u +
+                         (u64)ru.ru_utime.tv_usec, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->zstime_us, (u64)ru.ru_stime.tv_sec * 1000000u +
+                         (u64)ru.ru_stime.tv_usec, __ATOMIC_RELAXED);
+    }
+}
+
 /* The owner is exiting: its slot stays, marked, for as long as its zombie
  * does. A kernel's exited task is still a task until its parent reaps it --
  * kill(pid, 0) finds it, getpgid answers for it, /proc/<pid> shows it -- and
@@ -3207,9 +3348,11 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
  * back by the full-table reclaim. */
 void proctab_unregister(s32 pid) {
     if (!g_tab || pid <= 0) return;
-    if (pid == (s32)getpid()) { g_own_slot = -1; g_mem_ent = NULL; }
+    int own = pid == (s32)getpid();
+    if (own) { g_own_slot = -1; g_mem_ent = NULL; }
     for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
+            if (own) zombie_final(&g_tab[i]);
             __atomic_store_n(&g_tab[i].exited, 1, __ATOMIC_RELEASE);
             return;
         }
@@ -3273,6 +3416,25 @@ int proctab_ident(s32 pid, u32 *ruid) {
 
 static int slot_current(struct ProcEnt *e, s32 pid);
 
+/* Is host task `pid` there, ours to signal, and yet hidden from us by the
+ * host's /proc? A /proc mounted hidepid=1 or 2 -- Android's, since 7 --
+ * shows a task only to whoever may ptrace it, and a kernel before 4.10 lets
+ * nobody but CAP_SYS_PTRACE at a task with no mm, a zombie among them: a
+ * same-uid zombie, whose /proc/<pid> is still there on a newer kernel, is
+ * missing on such a host (a Galaxy S7's 3.18), while kill(pid, 0), getpgid
+ * and getsid still find it. A live task is hidden from a same-uid reader only
+ * when it is no longer dumpable, and no guest process ever is on the host
+ * (PR_SET_DUMPABLE is recorded, not applied: sys_proc.c), so a guest pid the
+ * host hides is one with no mm left -- a zombie, or a task on its way to
+ * being one. stat, which takes no descriptor: a guest whose table is full
+ * must not make a live process look hidden. */
+static int task_hidden(s32 pid) {
+    char path[64];
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    return stat(path, &st) != 0 && kill(pid, 0) == 0;
+}
+
 /* The single-letter state of host task `pid` (its /proc stat): 0 when it
  * cannot be read. */
 static char task_state(s32 pid) {
@@ -3298,9 +3460,66 @@ int proctab_zombie(s32 pid) {
             if (__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE)) return 1;
             /* Killed outright (SIGKILL): nothing of it ran to say so. */
             char st = task_state(pid);
-            return st == 'Z' || st == 'X';
+            return st ? st == 'Z' || st == 'X' : task_hidden(pid);
         }
     return 0;
+}
+
+/* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: every guest zombie is one the host
+ * hides, as a hidepid /proc before 4.10 hides them (task_hidden) -- path.c
+ * sends the host's /proc/<pid> for one to a name that is not there, and
+ * the /proc listing leaves it out -- so that what the emulator serves for
+ * one in its place runs on any host. */
+int proctab_hide_forced(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, getenv("ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE") != NULL);
+}
+
+/* Is `pid` a guest zombie whose /proc/<pid> the host does not show? Where
+ * the host shows it, the host's files are its kernel's own answers, which
+ * the emulator rewrites as it does a live process's; where it does not, the
+ * emulator serves them in their place (sys_procfs.c). The host is asked
+ * first: one stat, before any of the registry, for every name under a live
+ * process's /proc/<pid> that comes this way. */
+int proctab_zombie_hidden(s32 pid) {
+    if (!g_tab || pid <= 0 || pid == (s32)getpid()) return 0;
+    if (!proctab_hide_forced()) {
+        char path[64];
+        struct stat st;
+        snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+        if (stat(path, &st) == 0) return 0;
+    }
+    return proctab_zombie(pid) && kill(pid, 0) == 0;
+}
+
+int proctab_zombie_get(s32 pid, ProcZombie *z) {
+    if (!g_tab || pid <= 0) return 0;
+    for (int i = 0, n = slots_used(); i < n; i++) {
+        struct ProcEnt *e = &g_tab[i];
+        if (__atomic_load_n(&e->pid, __ATOMIC_ACQUIRE) != pid) continue;
+        if (!slot_current(e, pid)) return 0;
+        u64 w[2];
+        w[1] = __atomic_load_n(&e->comm[1], __ATOMIC_ACQUIRE);
+        w[0] = __atomic_load_n(&e->comm[0], __ATOMIC_RELAXED);
+        memcpy(z->comm, w, 16);
+        z->comm[15] = 0;
+        z->ppid = __atomic_load_n(&e->zppid, __ATOMIC_RELAXED);
+        z->start = e->start;
+        z->utime_us = __atomic_load_n(&e->zutime_us, __ATOMIC_RELAXED);
+        z->stime_us = __atomic_load_n(&e->zstime_us, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
+
+/* Our comm changed -- an exec named us for the program, or our main thread
+ * named itself: our slot says so. */
+void proctab_comm_publish(void) {
+    struct ProcEnt *e = own_entry();
+    if (!e) return;
+    u64 w[2];
+    comm_words(w);
+    comm_store(e, w);
 }
 
 /* Does the slot that matched `pid` still belong to the process that wrote it?
@@ -3325,7 +3544,15 @@ int proctab_zombie(s32 pid) {
  *
  * A host that cannot answer starttime at all reads 0 both here and in the
  * registrar, so the check degrades to plain membership rather than hiding
- * every guest process from every other. */
+ * every guest process from every other. One that will not answer it for this
+ * pid alone -- a zombie that a hidepid /proc hides (task_hidden) -- reads 0
+ * here and not in the registrar; the slot is current then if the host still
+ * has a task under the number that is ours to signal. A number can come round
+ * only once its task is reaped, and the registry's reaper clears the slot;
+ * what is left is a guest process reaped where the emulator does not see it,
+ * whose number the host has handed to one of its own that is hidden from us
+ * as well -- a same-uid zombie, or a same-uid process that made itself
+ * undumpable. */
 static int slot_current(struct ProcEnt *e, s32 pid) {
     for (int t = 0; t < 64; t++) {
         u32 s1 = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
@@ -3333,8 +3560,10 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         u64 start = e->start;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1)
-            return start == proc_starttime(pid);
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s1) {
+            u64 now = proc_starttime(pid);
+            return start == now || (!now && task_hidden(pid));
+        }
     }
     return 1;
 }
@@ -4761,6 +4990,10 @@ static s32 ipc_wait_rpc(struct Machine *m, struct BReq *q,
             ret = read_full(s, r, sizeof *r) == 0 ? r->ret : -EIDRM;
             break;
         }
+        /* A sibling's fork holding the group (sys_proc.c, fork_quiesce):
+         * held here, the request left with the broker, and on waiting for
+         * its answer after it. */
+        fork_gate_pass(m);
         struct pollfd pfd = { .fd = s, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 100);
         if (pr < 0 && errno == EINTR) continue;   /* re-check the ring */
@@ -4931,4 +5164,126 @@ s32 msgbroker_ctl(struct Machine *m, s32 msqid, s32 cmd, struct MsgStat *st) {
         st->stime = r.atime; st->rtime = r.dtime; st->ctime = r.ctime;
     }
     return r.ret;
+}
+
+/* ---- F_SEAL_FUTURE_WRITE where the host has none (the story is at MfwTab) -- */
+
+static struct MfwTab *fw_tab(void) { return g_fw ? g_fw : &g_fw_local; }
+
+static u32 fw_hash(u64 ino) {
+    return (u32)((ino * 0x9E3779B97F4A7C15ull) >> 40) & (MFW_SLOTS - 1);
+}
+
+int proctab_fw_any(void) {
+    return __atomic_load_n(&fw_tab()->used, __ATOMIC_ACQUIRE) != 0;
+}
+
+int proctab_fw_has(u64 dev, u64 ino) {
+    struct MfwTab *t = fw_tab();
+    if (!ino || ino == MFW_FILLING || !__atomic_load_n(&t->used, __ATOMIC_ACQUIRE)) return 0;
+    u32 h = fw_hash(ino);
+    for (u32 k = 0; k < MFW_PROBE; k++) {
+        struct MfwEnt *e = &t->e[(h + k) & (MFW_SLOTS - 1)];
+        if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) == ino &&
+            __atomic_load_n(&e->dev, __ATOMIC_RELAXED) == dev)
+            return 1;
+    }
+    return 0;
+}
+
+/* The inodes of every descriptor the registry's processes hold, this one's
+ * included: what the sweep keeps. Regular files only. -1 where a process
+ * that is there cannot be read through -- a descriptor of it the policy will
+ * not let us stat may be the one that holds a sealed memfd, so the sweep
+ * then lets nothing go. A process gone meanwhile holds nothing. */
+typedef struct { u64 dev, ino; } FwLive;
+static int fw_live_cmp(const void *a, const void *b) {
+    const FwLive *x = a, *y = b;
+    if (x->ino != y->ino) return x->ino < y->ino ? -1 : 1;
+    return x->dev < y->dev ? -1 : x->dev > y->dev;
+}
+
+static int fw_collect(s32 pid, FwLive **v, size_t *n, size_t *cap) {
+    char dir[48];
+    if (pid) snprintf(dir, sizeof dir, "/proc/%d/fd", (int)pid);
+    else snprintf(dir, sizeof dir, "/proc/self/fd");
+    int bad = 0;
+    fdwin_enter();   /* the listing's descriptor: ours, briefly (machine.h) */
+    DIR *d = opendir(dir);
+    if (!d) bad = errno != ENOENT;
+    else {
+        struct dirent *de;
+        while (!bad && (de = readdir(d))) {
+            struct stat st;
+            if (de->d_name[0] == '.') continue;
+            if (fstatat(dirfd(d), de->d_name, &st, 0) != 0) {
+                bad = errno == EACCES || errno == EPERM;   /* not ENOENT: closed */
+                continue;
+            }
+            if (!S_ISREG(st.st_mode)) continue;
+            if (*n == *cap) {
+                size_t nc = *cap ? *cap * 2 : 256;
+                FwLive *nv = realloc(*v, nc * sizeof *nv);
+                if (!nv) { bad = 1; break; }
+                *v = nv;
+                *cap = nc;
+            }
+            (*v)[(*n)++] = (FwLive){ (u64)st.st_dev, (u64)st.st_ino };
+        }
+        closedir(d);
+    }
+    fdwin_leave();
+    return bad ? -1 : 0;
+}
+
+static void fw_sweep(struct MfwTab *t) {
+    u64 start = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
+    FwLive *v = NULL;
+    size_t n = 0, cap = 0;
+    int bad = fw_collect(0, &v, &n, &cap);
+    int slots = proctab_slots();
+    s32 me = (s32)getpid();
+    for (int i = 0; i < slots && !bad; i++) {
+        s32 pid = proctab_pid_at(i);
+        if (pid > 0 && pid != me) bad = fw_collect(pid, &v, &n, &cap);
+    }
+    if (bad) { free(v); return; }   /* unsure what is held: keep every record */
+    if (n) qsort(v, n, sizeof *v, fw_live_cmp);
+    for (u32 i = 0; i < MFW_SLOTS; i++) {
+        struct MfwEnt *e = &t->e[i];
+        u64 ino = __atomic_load_n(&e->ino, __ATOMIC_ACQUIRE);
+        if (!ino || ino == MFW_FILLING ||
+            __atomic_load_n(&e->seq, __ATOMIC_RELAXED) >= start)
+            continue;
+        FwLive key = { __atomic_load_n(&e->dev, __ATOMIC_RELAXED), ino };
+        if (n && bsearch(&key, v, n, sizeof *v, fw_live_cmp)) continue;
+        if (__atomic_compare_exchange_n(&e->ino, &ino, 0, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+            __atomic_sub_fetch(&t->used, 1, __ATOMIC_ACQ_REL);
+    }
+    free(v);
+}
+
+int proctab_fw_add(u64 dev, u64 ino) {
+    struct MfwTab *t = fw_tab();
+    if (!ino || ino == MFW_FILLING) return -EINVAL;
+    if (proctab_fw_has(dev, ino)) return 0;
+    u32 h = fw_hash(ino);
+    for (int pass = 0; pass < 2; pass++) {
+        for (u32 k = 0; k < MFW_PROBE; k++) {
+            struct MfwEnt *e = &t->e[(h + k) & (MFW_SLOTS - 1)];
+            u64 z = 0;
+            if (!__atomic_compare_exchange_n(&e->ino, &z, MFW_FILLING, 0,
+                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                continue;
+            __atomic_store_n(&e->dev, dev, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->seq, __atomic_fetch_add(&t->seq, 1, __ATOMIC_ACQ_REL),
+                             __ATOMIC_RELAXED);
+            __atomic_add_fetch(&t->used, 1, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&e->ino, ino, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if (!pass) fw_sweep(t);
+    }
+    return -ENOMEM;
 }

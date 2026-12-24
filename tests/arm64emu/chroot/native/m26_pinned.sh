@@ -143,39 +143,99 @@ openat2=ok" "$out"
     # (CI's linkat(AT_EMPTY_PATH) row in m5b, on a 6.10+ kernel). The test is
     # chroot mode's own (tests/arm64emu/chroot/c/closednum.c), byte for byte
     # against the kernel, over every route the pin takes.
-    if guest_cc "$M26D/closednum" tests/arm64emu/chroot/c/closednum.c; then
+    #
+    # And a second name whose directory the pin could not open ended the call
+    # before the kernel had judged the first: renameat(closed, "a", AT_FDCWD,
+    # "nodir/b") was ENOENT for its EBADF, and so was AT_EMPTY_PATH's source
+    # on a 6.10+ kernel (m5b's link_closedfd_nodir). c/nameorder.c crosses
+    # every way for the one to fail with every way for the other; with -l too,
+    # whose rename looks at both names first. The names the dispatcher refuses
+    # itself had no turn at all: an overlong, empty or NULL second name was
+    # answered for before the flags and the first one (fixtures/nullname.c has
+    # the NULL ones, of which qemu-user cannot be asked).
+    #
+    # And a name to be made, removed or renamed is not one to be followed or
+    # folded: rename("d/.", "x") moved d for the kernel's EBUSY, rmdir("link/")
+    # removed the directory behind the link, mkdir("nope/.") made nope
+    # (c/dotlast.c, c/lastname.c: the tree is looked at too).
+    #
+    # And every directory on the way has to be there and be one that may be
+    # searched, the one a ".." leaves again and those of a link's target
+    # included: a link to "nope/../f" opened f for the kernel's ENOENT
+    # (c/wayto.c). What the way leads to is what is asked about, however it is
+    # named: a /proc file through a link was the host's (fixtures/procvialink.c).
+    : >"$M26D/ln.a"
+    if ln "$M26D/ln.a" "$M26D/ln.b" 2>/dev/null; then m26ln=1; else m26ln=0; fi
+    for _ct in closednum nameorder nullname dotlast lastname wayto procvialink; do
+        _cs=tests/arm64emu/chroot/c/$_ct.c
+        case $_ct in
+        closednum) _cd="a number just closed stays closed beside a name the pin holds" ;;
+        nameorder) _cd="the first of two names has its refusal before the second" ;;
+        nullname)
+            _cd="a NULL one of two names has its EFAULT in its turn"
+            _cs=tests/arm64emu/chroot/fixtures/$_ct.c ;;
+        dotlast) _cd="a name ending in . or .. is no name to make, remove or rename" ;;
+        lastname) _cd="a name to make, remove or rename is judged as it is written" ;;
+        wayto) _cd="the way to a name is judged at every directory on it" ;;
+        procvialink)
+            _cd="a /proc file is the same one through a link to it"
+            _cs=tests/arm64emu/chroot/fixtures/$_ct.c ;;
+        esac
+        if ! guest_cc "$M26D/$_ct" "$_cs"; then
+            skip "m26 $_ct: could not build $_cs"
+            continue
+        fi
         cn_k=""
-        if [ -n "$ARM64EMU_NATIVE_EMU" ]; then
-            cn_k=$(emu "$M26D/closednum" 2>/dev/null)
-        elif have cc && cc -O1 -o "$M26D/cn_host" tests/arm64emu/chroot/c/closednum.c 2>/dev/null; then
+        if [ "$_ct" = procvialink ]; then
+            # Self-checking, and a host that keeps /proc/version from an app
+            # (Android's policy) is no reference for a guest, which reads it.
+            for _pn in version self/cmdline self/mounts self/environ; do
+                cn_k="$cn_k$_pn: link=same through=same dotdot=same both=same
+"
+            done
+            cn_k="${cn_k}exe: same
+clean=0"
+        elif [ -n "$ARM64EMU_NATIVE_EMU" ]; then
+            cn_k=$(emu "$M26D/$_ct" 2>/dev/null)
+        elif have cc && cc -O1 -o "$M26D/cn_host" "$_cs" 2>/dev/null; then
             cn_k=$(kref "$M26D/cn_host" 2>/dev/null)
         fi
         if [ -z "$cn_k" ]; then
-            skip "closed-number leg: no host compiler for the oracle"
-        else
-            for _pf in fast walk whole; do
-                R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
-                cp "$M26D/closednum" "$R/bin/closednum"
-                case $_pf in
-                walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
-                whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" /bin/closednum 2>&1) ;;
-                *) out=$(m26run "$R" /bin/closednum 2>&1) ;;
-                esac
-                if [ "$out" = "$cn_k" ]; then
-                    pass=$((pass + 1))
-                    echo "  ok   m26 ($_pf) a number just closed stays closed beside a name the pin holds"
-                else
-                    fail=$((fail + 1))
-                    echo "  FAIL m26 ($_pf) a number just closed stays closed beside a name the pin holds"
-                    printf '    kernel: %s\n' "$(echo "$cn_k" | tr '\n' '|')"
-                    printf '    cng   : %s\n' "$(echo "$out" | tr '\n' '|')"
-                fi
-                rm -rf "$R"
-            done
+            skip "m26 $_ct: no host compiler for the oracle"
+            continue
         fi
-    else
-        skip "closed-number leg: could not build tests/arm64emu/chroot/c/closednum.c"
-    fi
+        for _pf in fast walk whole l2s; do
+            # -l makes the hard links these two make, which Android's policy
+            # refuses the reference (EACCES): no kernel to compare with there.
+            case $_pf:$_ct in
+            l2s:nameorder | l2s:lastname)
+                if [ "$m26ln" = 0 ]; then
+                    skip "m26 ($_pf) $_cd: this host refuses every hardlink (EACCES)"
+                    continue
+                fi ;;
+            esac
+            R=$(mktemp -d); mkdir -p "$R/bin" "$R/tmp"
+            cp "$M26D/$_ct" "$R/bin/$_ct"
+            case $_pf in
+            walk) out=$(ARM64EMU_PATHFAST_OFF=1 m26run "$R" "/bin/$_ct" 2>&1) ;;
+            whole) out=$(ARM64EMU_ROOTFD_OFF=1 m26run "$R" "/bin/$_ct" 2>&1) ;;
+            l2s) out=$(m26run -l "$R" "/bin/$_ct" 2>&1) ;;
+            *) out=$(m26run "$R" "/bin/$_ct" 2>&1) ;;
+            esac
+            if [ "$out" = "$cn_k" ]; then
+                pass=$((pass + 1))
+                echo "  ok   m26 ($_pf) $_cd"
+            else
+                fail=$((fail + 1))
+                echo "  FAIL m26 ($_pf) $_cd"
+                printf '%s\n' "$cn_k" >"$M26D/cn.k"
+                printf '%s\n' "$out" >"$M26D/cn.o"
+                echo "    < kernel, > cng:"
+                diff "$M26D/cn.k" "$M26D/cn.o" | head -12 | sed 's/^/    /'
+            fi
+            rm -rf "$R"
+        done
+    done
 
     # The resolver's optimistic route answers a path with no link and nothing
     # of ours in it by one open of its directory, and leaves every other to

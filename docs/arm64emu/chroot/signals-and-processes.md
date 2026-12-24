@@ -118,6 +118,8 @@ with signals blocked — every host signal but the host libc's own (32 up to its
 thread to answer theirs), by the raw syscall with the kernel's 64-bit set
 (`host_block_all`). A `sigfillset`'d `sigset_t` is four bytes on 32-bit Bionic
 and blocked nothing above 32 there — none of the RT signals a flood is made of.
+What a broadcast has a thread do in there it does with `SIGSYS` blocked, so a
+call the host's filter refuses is never broadcast (`host_setid`).
 The same goes for the few places a thread queues a signal for itself (a traced
 self-stop, the signal a ptrace stop hands on, `sigq_push_local`): the handler
 is the only writer of the queue's head, and one that landed inside such a push
@@ -165,6 +167,20 @@ came from a syscall's own copy rather than from guest code, into the `EFAULT`
 that syscall returns, with no signal at all. The guest's disposition is
 unaffected — it is applied by the run loop from `pend_exc`, as
 for every synchronous fault.
+
+**Across a fork and an execve.** A fork child starts with an empty queue: it has
+its parent's by copy, and a child inherits no pending signal. But what is sent
+to the *child* is its own from the moment `fork` returns a pid, and the child
+runs a good deal of setup before it empties the copy, so whatever it had caught
+by then went too: a `kill` right after a fork was lost every time, and
+`cmd & kill $!` left `cmd` running. The host's signals are therefore held from
+before the host `fork` (`sig_hold_all`) until the child's queue is its own
+(`sig_fork_child`), and wait in the kernel meanwhile; a new thread is started
+the same way. An execve keeps the pending set, less what a POSIX timer sent
+(`sigq_exec`, the kernel's `flush_itimer_signals`), and the new image has it by
+the dispositions it starts with. It used to empty the queue, which lost a signal
+that came in during the execve
+(`tests/arm64emu/chroot/fixtures/earlysig.c`).
 
 ### Guest delivery
 
@@ -584,6 +600,29 @@ unmarks it explicitly. `readv` with **no bytes** in it (`iovcnt == 0`, or every
 segment empty) is 0, not the `EINVAL` a buffer too small for one record earns:
 a vector of no bytes never reaches the file, since `do_iter_read` returns as
 soon as the imported total is zero — the kernel's own asymmetry.
+
+Readiness needs more than the host's file in one case: a process with a child
+the host's `SIGCHLD` misreports (a clone child, or one another process traces;
+*Clone children, and pidfds*, below), which blocks `SIGCHLD` and waits for it on
+a signalfd. The host's pending set is then not the guest's. The guest's own
+`SIGCHLD` may be in the SIGCHLD watcher's hand, and a clone child's signal not
+sent yet, so a `poll` that did not sleep missed one it should have found, every
+other time; and a `SIGCHLD` that is none of the guest's is in the set until the
+watcher takes it, waking whoever sleeps on the signalfd, so four waits in five
+said "readable" at a clone child's death and the read after that, on a blocking
+descriptor, never returned. So `ppoll`, `pselect6` and `epoll_pwait`, where a
+signalfd may be what answers (`sys_sig.c`, "a signalfd in a wait"), have every
+`SIGCHLD` sent before them judged first, and hold what the host answered to be
+true only if none was found to be nobody's from before the host's look until all
+of those sent by then had been judged. Otherwise `poll` and `select` look again,
+without sleeping; an epoll set cannot be asked twice (an edge, a one-shot), so
+each event it reported of a signalfd, or of a set that may hold one, is checked
+against the descriptor instead, the set's own fdinfo saying which that is, and
+one reported for nothing is taken out, a one-shot armed again
+(`sigfd_epoll_true`). A wait left with nothing goes on for what remains of its
+time. It costs such a process a few microseconds a wait, the watcher's wake and
+its answer, and no other anything.
+`tests/arm64emu/chroot/fixtures/sfdready.c`.
 `tests/arm64emu/chroot/c/sigmaskmirror.c` reads one from a worker while the main thread sits
 in a `read` with the signal blocked.
 
@@ -643,7 +682,16 @@ loop then declined to run the handler, leaving the guest with a bare `EINTR`
 and no signal. The enter path also
 tests for an already-deliverable signal before sleeping, as the kernel does —
 without it the queued-before-the-wait case, the one the idiom exists for, was
-not noticed until some later signal happened to wake the wait.
+not noticed until some later signal happened to wake the wait. A wait that ends
+with something queued that the temporary mask lets through leaves the caller's
+mask to the delivery point even where nothing handles it (`pwait_mask_leave`):
+a `SIGCHLD` at its default, caught because a clone child is about, is dropped
+under the mask it came under. Looked at after the caller's was back, it was
+blocked, stayed pending, and the wait answered `EINTR` for it
+(`tests/arm64emu/chroot/fixtures/chldwake.c`). One case differs from the
+kernel's: a signal ignored by default and pending already as an `epoll_pwait`
+lets it through ends that wait with `EINTR` there, and here is dropped and the
+wait goes on.
 
 The mask comes with its *size*, and `set_user_sigmask` refuses any but the
 kernel's own (8 bytes) with `EINVAL`, exactly as `rt_sigprocmask` and its
@@ -1051,8 +1099,38 @@ it for one from outside, whose pid a kernel would zero. On a host that cannot
 carry a private code (the known-layout tier above), a guest's queued siginfo
 goes through the receiver's inbox instead (`SIG_CARRY_QUEUED`), which only a
 guest posts to; one that found no room there, and so came as the host carries
-it, is taken for a guest's if it names a guest process. Kept as is
-everywhere: the siginfo
+it, is taken for a guest's if it names a guest process.
+
+Both marks lie past sixteen bits, and a kernel before 4.16 hands a `signalfd`
+reader only sixteen bits of a code: `signalfd_copyinfo` stored
+`(short)si_code`, where a handler and `sigwaitinfo` get the whole of a
+negative one. On a Galaxy S7's 3.18 a guest's own `sigqueue` read through a
+`signalfd` came back with a code of 511, and its queued `SI_SIGIO` with 507
+and no band or fd. The rest of such a record is what the full code would
+have given it, an `SI_QUEUE`'s pid, uid and value, so only the code is lost.
+The startup probe that asks whether the host carries a mark at all also
+reads one back through a `signalfd` (`sig_probe_sfd16`). Where the code
+comes back cut, each record's code is made whole before anything else reads
+it (`sig_sfd_code`): a positive 129 to 255 is what a thread mark leaves, and
+385 to 511 is what an origin mark leaves. No kernel sends those codes; a
+guest that queues one of them to itself, with a code of its own choosing,
+reads it back as a mark's there. `ARM64EMU_SIGNALFD_FORCE_CODE16` cuts the
+code as such a kernel does, on any host, and the suite runs `sigpoll` and
+`c/sigqwide` over it (`(short-code tier)`).
+
+The same kernels hand on less of a queued siginfo whose code is not negative,
+which a process may queue itself: before 4.16 it is copied out by the class
+of its code, and a code a process wrote has none, so it goes out as a kill's
+— the pid and the uid, and nothing past them. A seccomp-dressed `SIGSYS`
+(code 1) lost its `si_syscall` and `si_arch` that way on a Galaxy S7's 3.18.
+Another startup probe queues one to itself and reads it back
+(`sig_probe_poscut`); where the payload does not come back, such a siginfo
+that carries one goes through the receiver's inbox, which carries it whole
+(`sig_carry_send`). `ARM64EMU_SIGQUEUE_FORCE_INBOX` sends them that way on any
+host, and the suite runs `c/sigsysqueue` and `c/sigqwide` over it
+(`(inbox tier)`).
+
+Kept as is everywhere: the siginfo
 the inbox and the job-control carriers bring, which only a guest sends, with
 the sender's real uid in it for a `kill`. And the siginfos a ptrace stop
 makes up — a trap's, the tracee's own uid; a substituted signal's, the
@@ -1170,7 +1248,19 @@ nothing of it having run to say so): an empty `cmdline`, `maps`, `smaps` and
 `environ`, `auxv`, `mem` and `pagemap`, `ESRCH` for `smaps_rollup`, `EINVAL`
 for `mounts`, `ENOENT` for `exe`, `cwd` and `root` — where one killed outright
 used to be shown alive, with the command line and sizes it had. `ptrace`
-refuses to attach one (`EPERM`). `tests/arm64emu/chroot/fixtures/zombieproc.c`.
+refuses to attach one (`EPERM`). A host whose `/proc` is mounted hidepid and
+older than 4.10 does not show a zombie even to its parent — nobody without
+`CAP_SYS_PTRACE` may look at a task with no mm there — so the emulator serves
+its `/proc/<pid>` in the host's place (`sys_procfs.c`, "a zombie the host
+hides"): the directory, its `task` and `task/<pid>` (unlinked stand-ins with
+this kernel's listing, through whose descriptor a name is looked up by the
+view's own), its entry at the end of the `/proc` listing, and `status`,
+`stat` and `statm` built as the host's would read, from what its slot keeps
+— its comm, its parent, its starttime and the CPU time it used, written as it
+exits (`proctab_zombie_get`) — and what the host still answers for it (its
+process group, session and scheduling; its exit code to its parent's
+`WNOWAIT` wait). `tests/arm64emu/chroot/fixtures/zombieproc.c`, and its
+`(hidden-zombie tier)` row under `ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE`.
 
 What counts as a guest task: our own thread group (a process must be able to
 signal itself even with no registry slot — and one `tgkill(getpid(), tid, 0)`
@@ -1326,6 +1416,69 @@ mask describes the state already vetted and must not move.
 One cost worth keeping in mind: a fork pays eight uncontended lock round-trips,
 small but not free on fork-heavy guests.
 
+#### The libc's locks: a fork holds its siblings first
+
+The triple settles the emulator's locks, but the host libc has locks of its
+own that no handler of ours can reach, and one of them is not fork-safe at all.
+Android 8's Bionic passes every *contended* `pthread_mutex_lock` through
+`should_trace()` (`bionic_systrace.cpp`), which takes a static lock, `g_lock`,
+to ask whether the contention is to be traced — and nothing resets that lock
+at fork. `prepare` takes every emulator lock while the siblings still run, so
+they contend exactly then, and a fork made while one of them is inside
+`should_trace()` hands the child a lock nobody will ever release: the child's
+first contended mutex waits forever. A Go build under `--jit` on a Galaxy S7
+hung in a `compile` child stopped in `translate()` → `as_lock` →
+`should_trace()`, with no thread of its own holding `g_lock`.
+
+So a guest's fork — and the IPC broker's spawn, the other fork a guest thread
+makes — holds the rest of its thread group first, each thread where it is
+inside nothing of the libc's and holds nothing of ours (`sys_proc.c`, "a fork
+with its siblings held"):
+
+* **The gate.** The forking thread claims `m->fork_gate` (odd while held, a new
+  value for each claim), kicks every other guest thread with the reserved signal
+  (`FORKGATE_MAGIC`), and waits until each is parked for this claim. Then the
+  locks are taken and the host fork made, and the parent lets the siblings go
+  as soon as it returns.
+* **Where a thread parks.** At the run loop's boundary, which the kick's
+  attention brings a thread in guest code to, and a thread blocked in a host
+  syscall too: the kick interrupts the call, and the dispatcher restarts it
+  unseen afterwards with what is left of its timeout — the machinery a ptrace
+  attach's kick already relies on ("restarting a syscall the guest must not see
+  interrupted", `syscall.c`). The emulator's own waits — a ptrace stop, a group
+  stop, `wait4`/`waitid`, `sigsuspend`, `sigtimedwait`, the IPC broker's answer,
+  a vfork parent's wait, a main thread parked after its `exit(2)` — park where
+  they are and go back to waiting. The kick arms no kick timer: the forking
+  thread kicks again (1, 2, 4, … 16 ms) a thread that has not parked, and one
+  held in a wait goes back to that wait, where a timer would wake it every
+  millisecond.
+* **Threads on their way out.** A thread that has left the registry still runs
+  a libc's thread exit (TLS destructors, `free`, the libc's own thread list),
+  so it moves to a list of leavers that a fork waits on until the host has no
+  such task (`thr_reg_leave`).
+* **Mutual exclusion.** Two forks take turns. An execve's de_thread and a fork
+  each claim their own word and then look at the other's, with a full barrier
+  in between. A fork that sees de_thread is not made, since its thread is about
+  to be killed; an execve that sees a fork parks for it before calling anyone out.
+
+A kernel's fork does not stop the other threads, but nothing a guest can see
+tells the two apart: a sibling held for the copy looks like one that was not
+scheduled during it — and `dup_mmap` holds the mm's lock for writing, so a
+kernel's siblings mostly wait on their next page fault anyway. A process of one
+thread, nearly every fork, has nothing to hold and pays one uncontended lock. A
+sibling that cannot be brought to hold is waited for 2 s; the fork then goes
+ahead without it, as every fork did before, and says so once.
+
+`tests/arm64emu/chroot/fixtures/forkhold.c` is the guard. Its `held` rows keep
+the hold up for 300 ms (`ARM64EMU_FORK_DELAY`) and check that a running sibling
+made no progress meanwhile. Its default rows have a thread fork 60 times while
+others wait in each of those places, and check that none of them notices: no
+`EINTR`, no early return, no timeout started over. They also check that
+threads coming and going hang no fork, and that an execve racing the forks is
+still made. With the hold taken out, the `held` row fails. With one wait left
+unparked, every fork stalls 2 s and the run hits its alarm; a single stall
+fails the row too, through the notice the fork prints.
+
 #### A child inherits no descriptor of the emulator's own
 
 Guest fd == host fd, so every descriptor the emulator opens for itself on a
@@ -1422,10 +1575,18 @@ only under `__WCLONE` (or `__WALL`), while a wait without either finds only the
 others (`eligible_child`). A guest process is a host fork, whose exit signal is
 always `SIGCHLD`, so the host knows none of it. The parent keeps a table of its
 children — every one, clone children and ordinary ones alike (`sys_proc.c`,
-"clone children") — in a shared page made at its first fork, which each child
-enters *itself* into before it runs a guest instruction — so its death, and
-its `SIGCHLD`, cannot come before its entry — and consults it where the
-difference shows: the capture handler turns the host's `SIGCHLD` for a clone
+"clone children") — in a shared page made at its first fork, where it claims an
+entry before each host fork and whichever side of the fork is there first puts
+the pid in: the child before it runs a guest instruction, so its death, and its
+`SIGCHLD`, do not come before its entry, and the parent, before any other thread
+of its goes on, for a child killed before it got that far (the watcher, below,
+waits for a child being born to be known, `clonekid_unknown`). A child used to
+claim the entry too. One `SIGKILL`ed the moment `clone` returned was then no
+clone child to anyone, its death a `SIGCHLD`, and was counted as being born ever
+after; and two born at once in a process that had reaped a table's worth of them
+went for the same entry, the loser going without
+(`tests/arm64emu/chroot/fixtures/clonebirth.c`). The table is consulted where
+the difference shows: the capture handler turns the host's `SIGCHLD` for a clone
 child into the child's own signal, or drops it (`clonekid_exit_signal`, with
 `SIGCHLD` kept caught while such a child is to signal, since a `SIGCHLD` at its
 default is discarded as it is sent); and a wait that *names* the child —
@@ -1437,7 +1598,7 @@ its answer is the first child ready, whichever kind — a clone child without
 answered from the table instead (`ck_waitid_any`): each child of the kind the
 kernel's rule selects, and of the group, is asked of the host by pid, `WNOHANG`,
 and the first with something to report is the answer; none of that kind at
-all — counting one forked and not yet entered — is `ECHILD`. To block it asks
+all — counting one being forked — is `ECHILD`. To block it asks
 the host for any child's state change without taking it (`WNOWAIT`), so it
 sleeps in the kernel and a signal ends it as it would, and goes round again;
 a ready child of the other kind makes that return at once, and the wait then
@@ -1452,7 +1613,7 @@ clone child: a parent that ignores `SIGCHLD` or set `SA_NOCLDWAIT` has its
 children reaped at their death — by the kernel, only those whose death signal
 is `SIGCHLD`, and by the host, which knows every child as one of those, all of
 them. So while a clone child is about (`clonekids_any`, counting a child from
-the fork, before it has entered itself), such a parent's `SIGCHLD` is caught
+before the fork), such a parent's `SIGCHLD` is caught
 rather than handed to the host to act on, the capture reaps the ordinary
 children itself, and a wait that gets to one first passes it by
 (`chld_autoreaped`), as a kernel's wait never sees it. The clone child used to
@@ -1501,9 +1662,50 @@ coalescing has it go. A host `SIGCHLD` that a guest thread takes while the
 watcher still holds one — handed back and not yet taken, or still being asked
 about (`cw_hold`) — came after it, and coalesces into it: the guest is told of
 the watcher's, whose siginfo a kernel that never let it go would have kept
-(`cw_overtake`), and the hand-back finds its slot taken when it arrives. A wait that reaps a clone child before anything took its
+(`cw_overtake`), and the hand-back finds its slot taken when it arrives. Where
+the one taken is none of the guest's, or is a clone child's own signal, the
+hand-back may have been dropped behind it, and whoever took it sends it again,
+under the same token, before going on (`cw_resend`; the slot is claimed once,
+so one that was not dropped is no second notice). And a thread that unblocks
+`SIGCHLD` has a pending one before it goes on, as the kernel delivers it before
+the unblocking call returns, and finds it in a `sigpending`, a `sigtimedwait`,
+a `signalfd` read or a `poll` of one that does not wait: every `SIGCHLD` the
+host sent before the call is waited for to be judged, whether still pending or
+in the watcher's hand (`sig_chld_sync`), a clone child's own signal, which is
+sent only then, with it. A flag the watcher sets once it has one (`cw_hold`) is
+not enough for that -- the host gives it the signal inside its
+`rt_sigtimedwait`, and a loaded host is likeliest to preempt it on the way out
+-- so while it is in there (`cw_turn`) it is called out and its answer waited
+for.
+`tests/arm64emu/chroot/fixtures/chldbehind.c` asks for each, a second time with
+the watcher held 40 ms at every notice (`ARM64EMU_SIGCHLD_WATCH_DELAY`, the
+`slow-watcher tier` row). A wait that reaps a clone child before anything took its
 notice sends it as it reaps (`clonekid_reaped`): the kernel's went at the
 death, before any wait could see it. Each notice goes once (`clonekid_tell`).
+
+The host's coalescing takes more than that, for it keeps one `SIGCHLD` of
+however many deaths, where the kernel had a clone child's own signal, and the
+`SIGCHLD` of an ordinary child, each to itself. Whoever takes a `SIGCHLD`
+therefore looks for what went behind it (`chld_judged`). Clone children dead
+with nothing sent for them have their signals sent there and then
+(`clonekids_tell_dead`): of several killed together only the first used to be
+told of, and the others' signals came when they were waited for -- never, to a
+parent that waited for the signal first. And where the one taken was none of
+the guest's, an ordinary child that died a moment after the clone child it was
+for is told of in its place (`chld_behind`); its `SIGCHLD` used to be lost. For
+that the table keeps, while the watcher runs, which ordinary children's deaths a
+`SIGCHLD` of the guest's accounts for: its own, or one it rightly went behind
+(`chld_accounted`), since of children that died together the kernel tells once,
+and a clone child's death later on must tell of none of them again. One that a
+wait reaps before anybody looked is asked about by the wait (`ck_chld_owed`). A
+stop or a continue that went behind a clone child's death is not looked for: its
+notice stays lost, and a wait finds it. Nor is one lost to another's being
+discarded: a caught signal whose default is to be ignored is dropped where it
+would be delivered, as `get_signal` drops it. It used to be raised again with
+the host's own default in place for a moment, as a stop still is, and a child
+that died in that moment had its `SIGCHLD` discarded by the host, a clone
+child's own signal with it. `tests/arm64emu/chroot/fixtures/clonebirth.c`.
+
 The capture hands a clone child's signal that its own thread blocks to the
 process too (`rq_put_quick`), and a `signalfd` read drops a record that is no
 guest's — reading again, so a blocking read blocks and an `O_NONBLOCK` one
@@ -1512,7 +1714,8 @@ any signal but `SIGCHLD` with such a code: `_sigpoll`'s, the band over the pid
 and the fd over the status. The watcher is a foreign task (`proc_foreign_add`),
 shown to the guest nowhere, and goes dormant once no such child is left and
 nothing it handed back is waiting, giving `SIGCHLD` back the host disposition
-the guest's alone makes it, until it is woken for the next one: like the tracer
+the guest's alone makes it (but see *What is pending stays pending*, below),
+until it is woken for the next one: like the tracer
 watchdog, it never ends (*ptrace(2)*, *Death of a tracer*, below).
 
 A notice caught only to be dropped — an ordinary child's, to a parent that
@@ -1527,6 +1730,42 @@ but those `signal(7)` lists as failing with `EINTR` whatever the disposition
 `sc_restart_nohandler`). The emulator used to hand the guest the `EINTR`: a
 `read` or an `epoll_wait` failed because a child died, in a process whose
 children's deaths the kernel would never have told it of.
+
+And one more is the emulator's own with no handler of its having run at all. The
+host wakes a thread that has `SIGCHLD` unblocked for one, but gives it to
+whoever asks first, and the watcher, going back to its `rt_sigtimedwait` at that
+moment — a fork had parked it, or a thread had called it out — may be that one.
+The host then restarts by itself most calls it finds nothing to deliver for, but
+not the ones that answer a plain `EINTR`: an `epoll_wait` failed with no signal
+to show for it, or ahead of the handler the watcher's hand-back was still to
+run, some two times in a hundred on a loaded machine where a child died as its
+parent forked another. A call that comes back `EINTR` with no handler of ours
+having said why is resumed the same way when the watcher took a `SIGCHLD` while
+it it ran and the thread had it unblocked (`sig_chld_stolen`).
+`tests/arm64emu/chroot/fixtures/chldwake.c`.
+
+**What is pending stays pending.** A kernel discards a pending signal where the
+process's own `rt_sigaction` has it ignored — `SIG_IGN`, or the default of
+`SIGCHLD`, `SIGCONT`, `SIGURG` and `SIGWINCH` (`do_sigaction`) — and nowhere
+else. The host does the same for each disposition it is given, whatever the
+emulator's reason: the last clone child reaped, a tracer gone, a handler dropped
+by an `execve` or by `SA_RESETHAND`, none of which a kernel looks at the pending
+set for. What the guest had blocked was lost each time — a `sigtimedwait` never
+had an ordinary child's `SIGCHLD` when the child died as its parent's last
+clone child was reaped, about once in ten thousand on a loaded machine. So for a
+reason of its own the emulator has the host ignore a signal only where none can
+be waiting, in a process of one thread that has it unblocked, and leaves an
+ignoring disposition that is there already alone; otherwise the signal stays
+caught, dropped where it would be delivered as above, until an `execve` looks
+again (`sig_host_set`, `sig_kept`). Not a `SIGCHLD` the guest has set to
+`SIG_IGN`: a child's death sends such a parent none, where the capture would
+have one pending, so what is pending is taken, the host told, and one somebody
+sent queued again behind that (`sig_chld_ignore`) — by the watcher as it goes
+dormant, while it runs. The other way round, a signal caught for a
+clone child or a tracer was not discarded by the guest's `rt_sigaction` at all;
+it is taken from the host and dropped there now (`sig_discard_pending`: the
+process's and the calling thread's; one sent to a sibling thread by number stays
+until that thread unblocks it). `tests/arm64emu/chroot/fixtures/pendkeep.c`.
 
 That was mostly theory until pidfds: Go's probe for them is exactly a clone
 child — a `CLONE_PIDFD` vfork child with exit signal 0, waited for through its
@@ -1563,7 +1802,31 @@ containment: only a guest process is reached, and in it only a number a guest
 can hold, below every descriptor the emulator keeps for itself
 (`guest_fd_ceiling`; `EBADF` above). The permission is the host's
 `ptrace_may_access`, so a host whose Yama scope refuses a non-descendant says
-`EPERM`, and one without the call says `ENOSYS` (`tests/arm64emu/chroot/c/pidfdgetfd.c`).
+`EPERM` (`tests/arm64emu/chroot/c/pidfdgetfd.c`).
+
+A host that makes pidfds may still lack what came after `pidfd_open`: Android's
+4.19 kernels backported it and `pidfd_send_signal`, and answer
+`waitid(P_PIDFD)` and `PIDFD_NONBLOCK` `EINVAL` and `pidfd_getfd` `ENOSYS`. The
+emulator serves each from what the descriptor names (its fdinfo's `Pid:`,
+which that backport shows). The wait is the one for that pid, as
+`kernel_waitid_prepare` makes it: `EBADF` for a descriptor that is no pidfd,
+`ECHILD` once the process is reaped, and the pid cannot be reused before then,
+as only the caller can reap it. `PIDFD_NONBLOCK` is the descriptor's
+`O_NONBLOCK`, set by `fcntl`, and a wait through an `O_NONBLOCK` pidfd that
+finds nothing says `EAGAIN` on every host (5.4 to 5.9 have `P_PIDFD` and not
+that rule). `pidfd_getfd` has no host stand-in: nothing else names another
+process's open file description, and a re-open of `/proc/<pid>/fd/N` makes a
+new one or none. The target's own emulator holds the descriptor at the same
+number, so it is asked. The asking thread listens on an abstract socket named
+for it and kicks the target with the request in the kick's siginfo
+(`PT_GETFD_MAGIC`). The target answers wherever a kick is served (the run
+loop's boundary, the emulator's waits, a ptrace or group stop), sending the
+descriptor by `SCM_RIGHTS`, or the `EBADF` its absence is. Each end checks the
+other by `SO_PEERCRED`. Two answers are not the kernel's. A target the host
+itself holds stopped serves no kick, so it is `EAGAIN` after five seconds. The
+permission is the emulator's ptrace attach rule, any guest process's.
+`ARM64EMU_PIDFD_FORCE_OLD` makes any host such a one, and the suite's
+`(old-pidfd tier)` rows run the pidfd tests over it.
 `tests/arm64emu/chroot/c/pidfd.c` (differential) and `tests/arm64emu/chroot/fixtures/clonepidfd.c`
 (self-checking: qemu-user writes no descriptor for a vfork child and turns exit
 signals into its own).
@@ -1883,11 +2146,19 @@ thread-local `g_ptrace_*` int gates the hot paths):
   the time the creator can report the event — a tracer's wait on it never sees
   a not-a-tracee window) and parks in its initial attach stop *after* the wake
   (so `clone()` in the creator is not blocked on the tracer resuming the
-  child), before any guest code runs. Each thread then reports its own
-  syscall/signal stops on its own link. A thread's `exit(2)` is **always**
-  published as a synthetic exit — a thread death is never a host-waitable
-  event — and `exit_group` (or a terminating signal) fans the death out to
-  every live link of the group (`ptrace_report_exit_group`), since the sibling
+  child), before any guest code runs — and after the creator's event stop is
+  published, which it is held for (`GThread.pt_hold`, `ptrace_report_clone`).
+  That is the order a kernel's two stops are in, promised or not: its creator
+  does not sleep in the clone and goes straight on to the event stop, where
+  ours sleeps in the handshake and used to come second every other time. It
+  matters because an event stop the tracer has not collected dies with its
+  thread, on a kernel as here: a tracer that had resumed the new thread first
+  lost the creation altogether when that thread exec'd at once
+  (`tests/arm64emu/chroot/ptrace/cloneorder.c`, `mtexec.c`). Each thread then
+  reports its own syscall/signal stops on its own link. A thread's `exit(2)`
+  is **always** published as a synthetic exit — a thread death is never a
+  host-waitable event — and `exit_group` (or a terminating signal) fans the
+  death out to every live link of the group (`ptrace_report_exit_group`), since the sibling
   threads die without running their own exit paths (a parked one dies inside
   its service loop; the tracer-side mailbox wait also bails to `-ESRCH` when a
   link flips to exited under it). A tracee `SIGKILL`ed *while parked in a stop*
@@ -2332,7 +2603,25 @@ returned before `strace` had heard of its child's exit. So
   wait then passes by too: `chld_autoreaped`). A tracer may collect an exit as
   it is published, before the child is a zombie to read; the host's own notice,
   which comes once it is, is then the one told. Either goes once
-  (`JCA_DEATH_FREE`, `JCA_DEATH_TOLD`). The death of a tracer that is the
+  (`JCA_DEATH_FREE`, `JCA_DEATH_TOLD`). And it is there when the tracer's
+  wait returns, as the kernel's is (`wait_task_zombie` notifies the parent
+  before it hands the status over): the collection waits for the process to be
+  a zombie and for the parent to have taken the notice
+  (`pt_release_collected`, with a bound), however the child died -- a
+  `SIGKILL`'s death, which no exit of the child's publishes, included
+  (`ptrace_reap_dead`) -- and a tracee leaving a stop for one
+  its watcher is still handing back (`sig_chld_settle`), or, where it blocks
+  `SIGCHLD` there, as it unblocks it (`sig_chld_sync`). A parent the tracer
+  holds in a stop so takes its `SIGCHLD` first when it is resumed; it used to
+  be past the next `execve` by then
+  (`tests/arm64emu/chroot/ptrace/chldorder.c`). Blocking it is the usual case:
+  glibc's `fork` blocks every signal around its clone since 2.41, so a shell
+  is stopped at its fork event with `SIGCHLD` blocked, and it is the watcher
+  that takes the host's notice -- while the release, sent meanwhile, waits
+  pending and has the hand-back dropped behind it (`cw_resend`). While the
+  collection waits, the death is still on the link, and is that wait's alone
+  (`pt_claim_death`): another thread of the tracer's in a wait of its own was
+  given the same death again (`tests/arm64emu/chroot/ptrace/deathonce.c`). The death of a tracer that is the
   parent's own child releases its held children first, as `exit_ptrace` does
   before the tracer's own notice — which then finds `SIGCHLD` pending already
   (`ptrace_tracer_died`). The watcher's look can release them as the tracer

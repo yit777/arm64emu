@@ -145,6 +145,18 @@ static int pin_ro(struct Machine *m, const PathPin *p) {
     return p->l2s_ro || host_ro(m, p->host);
 }
 
+/* What a call that changes the file a pin names is told under a :ro bind: the
+ * kernel asks about the mount once the lookup has found the file
+ * (mnt_want_write in do_fchownat, chmod_common, vfs_utimes, the xattr calls),
+ * so a name that is not there is ENOENT on a read-only mount as anywhere. 0
+ * where no such bind covers it. */
+static u64 ro_refusal(struct Machine *m, const PathPin *p) {
+    if (!pin_ro(m, p)) return 0;
+    struct stat st;
+    return fstatat(p->dfd, p->name, &st, p->pinned ? AT_SYMLINK_NOFOLLOW : 0) < 0
+               ? host_err() : (u64)(s64)-EROFS;
+}
+
 /* Same question asked of an open fd, for the syscalls that name a file by
  * descriptor rather than by path. A read-only bind was only ever enforced on
  * the path-taking calls, so a guest that opened a file -- read-only was enough,
@@ -1095,135 +1107,13 @@ int l2s_deref_pin(struct Machine *m, PathPin *p) {
     int ro = p->l2s_ro;                       /* the name's verdict stays (pin_ro) */
     path_unpin(p);
     *p = d;
-    p->name = d.pinned ? p->base : p->host;   /* into p's own storage, not d's */
+    p->name = p->host + (d.name - d.host);    /* in p's own storage, not d's */
     p->l2s_ro = ro;
     return 1;
 #else
     (void)m; (void)p;
     return 0;
 #endif
-}
-
-/* Copy `from` into `to`, data extents only. The copy is bounded by what the
- * guest itself WROTE, not by the size it gave the file: a memfd is sparse, and
- * a guest can ftruncate one to a terabyte for the price of a syscall. Reading
- * that through to EOF used to be a terabyte of zeros read and written --
- * minutes of the emulator's time, and every hole made real in the snapshot,
- * which is the host's memory, on a request the guest can repeat at will. So
- * the copy walks the file's data extents (SEEK_DATA/SEEK_HOLE, which shmem
- * has had since 3.8, and the tier's backing filesystems too), copies those,
- * and sets the length once at the end, leaving the holes holes. A filesystem
- * that cannot answer SEEK_DATA (EINVAL) is copied through, as before; ENXIO
- * is the end of the data. What remains is proportional to the guest's own
- * writes, which it paid for in the same currency. Returns 0 or -1. */
-static int snapshot_data(int from, int to) {
-    struct stat st;
-    if (fstat(from, &st) < 0) return -1;
-    char buf[65536];
-    off_t off = 0, size = st.st_size;
-    while (off < size) {
-        off_t dstart = lseek(from, off, SEEK_DATA);
-        if (dstart < 0) {
-            if (errno == ENXIO) break;              /* holes to the end */
-            if (errno != EINVAL) return -1;
-            dstart = off;                           /* no extent map: all data */
-        }
-        off_t dend = lseek(from, dstart, SEEK_HOLE);
-        if (dend < 0) {
-            if (errno != EINVAL) return -1;
-            dend = size;
-        }
-        for (off = dstart; off < dend; ) {
-            size_t want = (size_t)(dend - off) < sizeof buf ? (size_t)(dend - off) : sizeof buf;
-            ssize_t rd = pread(from, buf, want, off);
-            if (rd == 0) break;                     /* shrunk under us */
-            if (rd < 0 || pwrite(to, buf, (size_t)rd, off) != rd) return -1;
-            off += rd;
-        }
-        off = dend;
-    }
-    /* The length the guest set, holes included; a file resized meanwhile is
-     * left the length it has now, as a plain copy would have found it. */
-    if (fstat(from, &st) < 0) return -1;
-    return ftruncate(to, st.st_size);
-}
-
-/* Fallback when the host refuses to re-open one of our own fds by path:
- * Android's SELinux denies opening /proc/self/fd/N when N is a memfd (sealed
- * or not, EACCES), and apk-tools' triggers are scripts in a sealed memfd that
- * the interpreter re-opens exactly that way. Read access can still be granted
- * faithfully: snapshot the contents into a fresh anonymous object and seal it,
- * so writes keep failing (as they would on apk's own sealed original). Gated
- * on the link target actually naming a memfd -- a plain file's EACCES stays
- * the host's answer, keeping normal permission semantics intact.
- *
- * BOTH ends of that have to work on a host with no memfd_create, where the
- * guest's memfds are the fallback tier's unlinked files (sys_misc.c): the link
- * then names a backing file rather than "/memfd:...", and the snapshot has to
- * be another such file, whose seals the broker registry holds because the host
- * cannot. Reading the link into 64 bytes was the other half of that -- a
- * backing path does not fit, so the tier's own memfds failed the gate on the
- * spelling alone. *tiered says the returned fd needs the emulator's seal
- * enforcement, since the host will not refuse a write to a plain file.
- * Returns the new fd, or -1 with errno for host_err(). */
-static int own_memfd_reopen(CPU *c, int own, int gflags, int *tiered) {
-#ifndef F_ADD_SEALS
-#define F_ADD_SEALS (1024 + 9)
-#endif
-    char link[64], tgt[PATH_MAX];
-    *tiered = 0;
-    snprintf(link, sizeof link, "/proc/self/fd/%d", own);
-    ssize_t tn = readlink(link, tgt, sizeof tgt - 1);
-    if (tn < 8) { errno = EACCES; return -1; }
-    tgt[tn] = 0;
-    if (memcmp(tgt, "/memfd:", 7) && !strstr(tgt, "/a64-memfd.")) {
-        errno = EACCES;
-        return -1;
-    }
-    if ((gflags & O_ACCMODE) != O_RDONLY || (gflags & G_O_DIRECTORY)) {
-        errno = EACCES;
-        return -1;
-    }
-    struct stat st;
-    if (fstat(own, &st) < 0 || !S_ISREG(st.st_mode)) { errno = EACCES; return -1; }
-    /* Held while the copy is made -- the guest gets the number only once
-     * the snapshot is complete (machine.h, "the emulator's own
-     * descriptors"); forgotten, not closed, on the way out. */
-    fdwin_enter();
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-    int nfd = (int)syscall(SYS_memfd_create, "fdreopen", 2 /* MFD_ALLOW_SEALING */);
-#else
-    int nfd = memfd_create("fdreopen", MFD_ALLOW_SEALING);
-#endif
-    if (nfd < 0) {
-        nfd = a64_mfdfile(0);                    /* the tier's own backing */
-        if (nfd < 0) { fdwin_leave(); errno = EACCES; return -1; }
-        *tiered = 1;
-    }
-    fdheld_add(nfd);
-    fdwin_leave();
-    if (snapshot_data(own, nfd) < 0) {
-        fdheld_close(nfd);
-        errno = EACCES;
-        return -1;
-    }
-    if (*tiered) {
-        /* Sealed where the seals live for this tier. Without the registry
-         * there is nothing to enforce them, and handing back a writable
-         * snapshot of a sealed original would be worse than refusing. */
-        if (mfdbroker_reg(c->m, nfd, 0xf /* SEAL|SHRINK|GROW|WRITE */,
-                          "fdreopen") < 0) {
-            fdheld_close(nfd);
-            errno = EACCES;
-            return -1;
-        }
-    } else {
-        /* Seal best-effort: still a correct read-only view if the kernel
-         * refuses. */
-        fcntl(nfd, F_ADD_SEALS, 0xf /* SEAL|SHRINK|GROW|WRITE */);
-    }
-    if (gflags & O_CLOEXEC) fcntl(nfd, F_SETFD, FD_CLOEXEC);
-    return fdheld_forget(nfd);   /* offset 0, like the re-open the host denied */
 }
 
 /* open(2) promises the LOWEST free descriptor, and here the guest's numbers are
@@ -1248,10 +1138,85 @@ static const char *proc_zone_canon(const char *canon, const char *host) {
          : (proc_zone_path(host) ? host : NULL);
 }
 
+/* Is there anything in an open's flags a read-only mount has a say in? Access
+ * mode 3 is none: it checks for both and opens for neither. */
+#define G___O_TMPFILE 020000000
+static int open_asks_ro(int gflags) {
+    int acc = gflags & O_ACCMODE;
+    return !(gflags & O_PATH) && (acc == O_WRONLY || acc == O_RDWR ||
+                                  (gflags & (O_CREAT | O_TRUNC | G___O_TMPFILE)));
+}
+
+/* Such an open of a name under a :ro bind. The bind is the host's own writable
+ * directory, so what the mount would have refused is refused here, where the
+ * kernel comes to it (do_open, do_dentry_open):
+ *
+ *  - a name that is not there is EROFS to O_CREAT, and ENOENT otherwise;
+ *  - one that is there is EEXIST to O_EXCL, EISDIR if it is a directory, ELOOP
+ *    if it is a link not to be followed;
+ *  - a file is EROFS to O_TRUNC, and to a writable open once its mode allows
+ *    it: EACCES comes first, and root has none;
+ *  - O_TMPFILE is EROFS in any directory.
+ *
+ * All else opens, as it does on a mount that is read-only for real: a file
+ * that is there with O_RDONLY|O_CREAT -- how a lock file is opened -- and a
+ * FIFO, a device or a socket in any mode, which is no write to the mount.
+ *
+ * Returns the errno, 0 for an open that writes nothing, or 1 for one of what
+ * is no file, with every flag that makes or empties a name taken out of
+ * *hflags: between this look and the open the name can be removed or replaced,
+ * and the host would make it or empty it. For 1 it can still become a file
+ * opened writable, which the caller looks for (ro_opened). */
+static int ro_open(struct Machine *m, const PathPin *p, int gflags, int *hflags) {
+    int acc = gflags & O_ACCMODE, e = 0, special = 0;
+    struct stat st;
+    if (fstatat(p->dfd, p->name, &st,
+                p->pinned || (gflags & G_O_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) < 0)
+        e = errno;
+    if (gflags & G___O_TMPFILE) e = e ? e : S_ISDIR(st.st_mode) ? EROFS : ENOTDIR;
+    else if (e) e = e == ENOENT && (gflags & O_CREAT) ? EROFS : e;
+    else if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) e = EEXIST;
+    else if (S_ISDIR(st.st_mode)) e = EISDIR;
+    else if (gflags & G_O_DIRECTORY) e = ENOTDIR;
+    else if (S_ISLNK(st.st_mode)) e = ELOOP;
+    else if (!S_ISREG(st.st_mode)) special = 1;
+    else if (gflags & O_TRUNC) e = EROFS;
+    else if (acc == O_WRONLY || acc == O_RDWR)
+        e = access_pinned(p, acc == O_RDWR ? R_OK | W_OK : W_OK) < 0 && !fake_root(m) &&
+                    (errno == EACCES || errno == EPERM)
+                ? errno : EROFS;
+    if (e) return -e;
+    *hflags &= ~(O_CREAT | O_EXCL | O_TRUNC);
+    return special;
+}
+
+/* The descriptor such an open came back with: a file after all is closed. */
+static int ro_opened(int fd) {
+    struct stat st;
+    if (fd < 0 || (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode))) return fd;
+    close(fd);
+    errno = EROFS;
+    return -1;
+}
+
+/* The refusal of an open's name, when it is made here and not by the host:
+ * build_open_flags judges the flags before the name is read, so a set it does
+ * not take is EINVAL whatever the name. Which sets those are is the kernel's
+ * to say (O_CREAT|O_DIRECTORY is one since 6.4): it is asked with no directory
+ * to open anything in. */
+static u64 open_refusal(int hflags, int err) {
+    return openat(-1, ".", hflags, 0) < 0 && errno == EINVAL ? (u64)(s64)-EINVAL
+                                                             : (u64)(s64)err;
+}
+
 SYSDEF(openat) {
     PathPin pin;
     char canon[PATH_MAX];
     int gflags = (int)a2;
+    /* O_PATH drops every flag but three (build_open_flags): it makes nothing
+     * and writes nothing, whatever else is asked. */
+    if (gflags & O_PATH)
+        gflags &= O_PATH | G_O_DIRECTORY | G_O_NOFOLLOW | O_CLOEXEC;
     unsigned rf = (gflags & G_O_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
     if (gflags & O_CREAT) rf |= PATH_CREATING;   /* "/nope/" -> EISDIR, not ENOENT */
     /* O_CREAT|O_EXCL never follows a final symlink (the kernel's LOOKUP_EXCL):
@@ -1260,8 +1225,9 @@ SYSDEF(openat) {
      * exactly the race O_EXCL exists to prevent -- and a dangling link made the
      * open succeed where the kernel refuses it. */
     if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) rf |= PATH_NOFOLLOW_LAST;
+    int hflags = oflags_g2h(gflags);
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
-    if (r < 0) return (u64)(s64)r;
+    if (r < 0) return open_refusal(hflags, r);
     /* The kernel takes the descriptor FIRST (get_unused_fd_flags, ahead of the
      * lookup), so an open that has no descriptor to return creates nothing.
      * The pin walk's FIRST allocation is what the kernel would have handed a
@@ -1276,36 +1242,14 @@ SYSDEF(openat) {
         return (u64)(s64)-EMFILE;
     }
     const char *host = pin.host;
-    /* Write intent into a :ro bind -> EROFS: an access mode other than
-     * O_RDONLY, or O_TRUNC (which the kernel counts as write access), or a
-     * creation the open would have to perform. O_CREAT/O_TRUNC/O_ACCMODE are
-     * in the pass-through set, so the host bits apply to the guest flags
-     * unchanged.
-     *
-     * O_CREAT on a name that EXISTS is not a write: open_last_lookups drops
-     * the create (its EROFS is remembered only for the case where the lookup
-     * finds nothing) and the open proceeds read-only, so a kernel answers
-     * that open with a descriptor, O_EXCL with EEXIST, and a directory with
-     * EISDIR. Rather than trust a look before the open, the host is never
-     * handed O_CREAT here: a missing name then answers ENOENT, which is the
-     * EROFS a kernel gives for the create it would have had to do. */
-    int hflags = oflags_g2h(gflags);
-    int ro = 0;
-    if ((gflags & (O_ACCMODE | O_CREAT | O_TRUNC)) && (ro = pin_ro(c->m, &pin))) {
-        if ((gflags & O_ACCMODE) != O_RDONLY || (gflags & O_TRUNC)) {
-            path_unpin(&pin);
-            return (u64)(s64)-EROFS;
-        }
-        if (gflags & O_CREAT) {
-            struct stat est;
-            int er = fstatat(pin.dfd, pin.name, &est,
-                             pin.pinned ? AT_SYMLINK_NOFOLLOW : 0) < 0 ? errno : 0;
-            if (er == ENOENT) er = EROFS;
-            else if (!er && (gflags & O_EXCL)) er = EEXIST;
-            else if (!er && S_ISDIR(est.st_mode)) er = EISDIR;
-            if (er) { path_unpin(&pin); return (u64)(s64)-er; }
-            hflags &= ~(O_CREAT | O_EXCL);
-        }
+    int ro = -1;                   /* what ro_open said, if it was asked */
+    if (open_asks_ro(gflags) && pin_ro(c->m, &pin)) {
+        /* (A name of a group is its data file to O_NOFOLLOW as well, and taken
+         * to O_EXCL either way.) */
+        if ((gflags & G_O_NOFOLLOW) && !(rf & PATH_CREATING && gflags & O_EXCL))
+            l2s_deref_pin(c->m, &pin);
+        ro = ro_open(c->m, &pin, gflags, &hflags);
+        if (ro < 0) { path_unpin(&pin); return open_refusal(hflags, ro); }
     }
     /* maps/cmdline/mounts: the guest view. */
     const char *pcanon = proc_zone_canon(canon, host);
@@ -1345,9 +1289,6 @@ SYSDEF(openat) {
                       * and O_NOFOLLOW is what refuses to walk into it. */
                      hflags | (pin.pinned ? O_NOFOLLOW : 0),
                      (mode_t)a3);
-    /* The name went missing between the look above and the open: still the
-     * create a read-only mount refuses. */
-    if (fd < 0 && errno == ENOENT && ro && (gflags & O_CREAT)) errno = EROFS;
     /* A guest that passed O_NOFOLLOW about one of the emulated-hardlink
      * scheme's names has just been told ELOOP about a name that is a regular
      * file to it, and that a host with real hardlinks would have opened. Only
@@ -1360,18 +1301,33 @@ SYSDEF(openat) {
         else
             errno = ELOOP;   /* not a group: the lookup's own misses are not the answer */
     }
+    if (ro > 0) fd = ro_opened(fd);
+    /* The name went missing between ro_open's look and the open: still the
+     * create a read-only mount refuses. */
+    if (fd < 0 && errno == ENOENT && ro >= 0 && (gflags & O_CREAT)) errno = EROFS;
     {   /* Close the pin before anything else allocates a descriptor. */
         int e = errno, dfd = pin.dfd;
         path_unpin(&pin);
         if (fd >= 0 && dfd >= 0 && fd > dfd) fd = fd_relower(fd, gflags & O_CLOEXEC);
         errno = e;
     }
-    int snap_tiered = 0;
+    /* The host refused to open one of this process's own descriptors again
+     * through its fd link -- Android's SELinux policy, for every memfd, in
+     * every mode. The new open file description is then made by the
+     * emulator: a dup of the descriptor, with the mode, flags and position of
+     * its own kept beside it (sys_ofd.c). apk-tools' triggers are scripts in
+     * a sealed memfd that the interpreter opens exactly that way, and Chrome
+     * and Firefox hand shared memory out read-only so. */
+    int ofd_acc_ = -1, ofd_fl_ = 0;
     if (fd < 0 && (errno == EACCES || errno == EPERM)) {
         int e = errno;   /* proc_own_fd_path may probe (access) and clobber it */
         int own = proc_own_fd_path(host);
-        if (own >= 0) fd = own_memfd_reopen(c, own, gflags, &snap_tiered);
-        else errno = e;
+        if (own >= 0) {
+            fd = ofd_reopen(c, own, hflags, &ofd_acc_, &ofd_fl_);
+            if (fd < 0) ofd_acc_ = -1;
+        } else {
+            errno = e;
+        }
     }
     /* Before any bookkeeping is hung on the number: the kernel hands out the
      * lowest free descriptor, so one at or above the guest's own limit is one
@@ -1379,31 +1335,39 @@ SYSDEF(openat) {
     if (fd >= 0 && !fd_within_limit(c, &fd)) return (u64)(s64)-EMFILE;
     if (fd >= 0) {
         mfd_track_close(fd);   /* fresh number: drop any stale class */
+        if (ofd_acc_ >= 0) {
+            int t = ofd_tag(fd, ofd_acc_, ofd_fl_, 0);   /* offset 0, as an open's */
+            if (t < 0) { close(fd); return (u64)(s64)t; }
+        } else {
+            ofd_track_close(fd);
+        }
         /* ...and remember the guest path it was opened under, which the host
          * path cannot tell once there are mounts (path.c). Not for a reopen of
          * an fd link: that spelling names no place, and the object under it is
          * whatever the link pointed at. */
-        fdname_note(fd, snap_tiered || proc_fd_link_path(host) ? NULL : canon);
-        /* A path re-open of a tier memfd (through a /proc fd link -- this
+        fdname_note(fd, proc_fd_link_path(host) ? NULL : canon);
+        /* A path re-open of a memfd (through a /proc fd link -- this
          * process's own, or another's /proc/<pid>/fd/N) hands back a new fd
-         * to the sealed inode; the host would let write(2) through where a
-         * real memfd's seal forbids it, so class the fd for the enforcement
-         * checks. Judged by what was OPENED, from the new descriptor's own
-         * link: the resolver hands the kernel the magic link itself (the
-         * backing is unlinked and has no other name), so the path spelling
-         * never names the backing -- a test on it classed nothing, and a
-         * guest wrote through F_SEAL_WRITE by re-opening /proc/self/fd/N
-         * (tests/fixtures/reflinkobj.c). A tier-backed snapshot from the
-         * fallback above is the same case reached the other way. */
-        if (snap_tiered) {
-            mfd_track_recv(fd);
-        } else if (proc_fd_link_path(host)) {
+         * to it, which the class cache must know of: a tier one's seals are
+         * the emulator's to enforce -- the host would let write(2) through
+         * where a real memfd's seal forbids it -- and so is a kernel one's
+         * F_SEAL_FUTURE_WRITE on a host that has none (sys_misc.c). Judged
+         * by what was OPENED, from the new descriptor's own link: the
+         * resolver hands the kernel the magic link itself (the backing is
+         * unlinked and has no other name), so the path spelling never names
+         * the backing -- a test on it classed nothing, and a guest wrote
+         * through F_SEAL_WRITE by re-opening /proc/self/fd/N
+         * (tests/fixtures/reflinkobj.c). */
+        if (proc_fd_link_path(host)) {
             char l[64], t[PATH_MAX];
             snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
             ssize_t tn = readlink(l, t, sizeof t - 1);
             if (tn > 0) {
                 t[tn] = 0;
+                struct stat mst;
                 if (strstr(t, "/a64-memfd.")) mfd_track_recv(fd);
+                else if (!strncmp(t, "/memfd:", 7) && fstat(fd, &mst) == 0)
+                    mfd_track_native(fd, (u64)mst.st_dev, (u64)mst.st_ino);
             }
         }
     }
@@ -1484,7 +1448,8 @@ int fd_track_dup(struct Machine *m, int oldfd, int newfd) {
     int r;
     if ((r = sigfd_track_dup(m, oldfd, newfd)) < 0 ||
         (r = procfs_track_dup(m, oldfd, newfd)) < 0 ||
-        (r = nl_track_dup(m, oldfd, newfd)) < 0) {
+        (r = nl_track_dup(m, oldfd, newfd)) < 0 ||
+        (r = ofd_track_dup(oldfd, newfd)) < 0) {
         fd_track_close(m, newfd);   /* whatever a class before it recorded */
         return r;
     }
@@ -1499,6 +1464,7 @@ void fd_track_close(struct Machine *m, int fd) {
     procfs_unmark_fd(m, fd);
     sigfd_unmark_fd(m, fd);
     mfd_track_close(fd);
+    ofd_track_close(fd);
     fdname_drop(fd);
     if (fd == 2) __atomic_store_n(&notice_on, 0, __ATOMIC_RELAXED);
 }
@@ -1533,6 +1499,7 @@ SYSDEF(read) {
      * signalfd's record is taken, and before any wait for one; a host file
      * hears of it from the host (XferCut.denied). */
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 1, 0); if (oe) return (u64)oe; }
     int denied = !guest_access_ok(a1, a2);
     if (denied && (nl_is_fd(c->m, (int)a0) || sigfd_tracked(c->m, (int)a0)))
         return (u64)(s64)-EFAULT;
@@ -1552,8 +1519,10 @@ SYSDEF(read) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 1, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? read((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
-                         : readv((int)a0, x.iov, x.n);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 0, x.iov, x.n, 1, 0, 0, &n))   /* a description of ours */
+        n = x.n == 1 ? read((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
+                     : readv((int)a0, x.iov, x.n);
     return xfer_finish(c, &x, n);
 }
 
@@ -1563,6 +1532,7 @@ SYSDEF(write) {
      * default destination to write to -- it would answer ENOTCONN. */
     if (nl_is_fd(c->m, (int)a0)) return nl_sendto(c, (int)a0, a1, a2);
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 1, 0); if (oe) return (u64)oe; }
     /* vfs_write's access_ok comes ahead of a seal's EPERM and of whatever a
      * synthesized /proc file makes of the bytes (read, above). */
     int denied = !guest_access_ok(a1, a2);
@@ -1583,8 +1553,10 @@ SYSDEF(write) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? write((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
-                         : writev((int)a0, x.iov, x.n);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 1, 0, 0, &n))
+        n = x.n == 1 ? write((int)a0, x.iov[0].iov_base, x.iov[0].iov_len)
+                     : writev((int)a0, x.iov, x.n);
     return xfer_finish(c, &x, n);
 }
 
@@ -1596,6 +1568,7 @@ SYSDEF(readv) {
         nl_maybe_readv(c, (int)a0, a1, (unsigned)a2, &nlret))
         return nlret;
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 1, 0); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, -1, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1618,13 +1591,16 @@ SYSDEF(readv) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, readv((int)a0, x.iov, x.n));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 0, x.iov, x.n, 1, 0, 0, &n)) n = readv((int)a0, x.iov, x.n);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(writev) {
     /* as in write; (unsigned)a2 as in readv above */
     if (nl_is_fd(c->m, (int)a0)) return nl_writev(c, (int)a0, a1, (unsigned)a2);
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 1, 0, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 1, 0); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1643,11 +1619,14 @@ SYSDEF(writev) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, writev((int)a0, x.iov, x.n));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 1, 0, 0, &n)) n = writev((int)a0, x.iov, x.n);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(pread64) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 0, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     size_t len = rw_count(a2);   /* as in read */
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
@@ -1663,6 +1642,7 @@ SYSDEF(pread64) {
 
 SYSDEF(pwrite64) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 0, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 0, (s64)a3); if (oe) return (u64)oe; }
     int denied = !guest_access_ok(a1, a2);   /* as in write */
     if (!denied && mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     size_t len = rw_count(a2);   /* as in read */
@@ -1674,8 +1654,10 @@ SYSDEF(pwrite64) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
-    ssize_t n = x.n == 1 ? pwrite((int)a0, x.iov[0].iov_base, x.iov[0].iov_len, (off_t)a3)
-                         : pwritev((int)a0, x.iov, x.n, (off_t)a3);
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 0, (s64)a3, 0, &n))   /* its O_APPEND */
+        n = x.n == 1 ? pwrite((int)a0, x.iov[0].iov_base, x.iov[0].iov_len, (off_t)a3)
+                     : pwritev((int)a0, x.iov, x.n, (off_t)a3);
     return xfer_finish(c, &x, n);
 }
 
@@ -1689,6 +1671,7 @@ SYSDEF(pwrite64) {
  * the offset in a single register and pos_h = 0. */
 SYSDEF(preadv2) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, (s64)a3 == -1, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }   /* -1 = current pos, as here */
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1699,6 +1682,8 @@ SYSDEF(preadv2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
+    if (ofd_rw((int)a0, 0, x.iov, x.n, (s64)a3 == -1, (s64)a3, (u32)a5, &n))
+        return xfer_finish(c, &x, n);
 #if defined(__BIONIC__) && defined(SYS_preadv2)
     n = syscall(SYS_preadv2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
 #else
@@ -1709,6 +1694,7 @@ SYSDEF(preadv2) {
 
 SYSDEF(pwritev2) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, (s64)a3 == -1, (s64)a3, (u32)a5, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, (s64)a3 == -1, (s64)a3); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1726,6 +1712,8 @@ SYSDEF(pwritev2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
+    if (ofd_rw((int)a0, 1, x.iov, x.n, (s64)a3 == -1, (s64)a3, (u32)a5, &n))
+        return xfer_finish(c, &x, n);
 #if defined(__BIONIC__) && defined(SYS_pwritev2)
     n = syscall(SYS_pwritev2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
 #else
@@ -1741,6 +1729,7 @@ SYSDEF(pwritev2) {
  * and the host wrapper reproduces that. */
 SYSDEF(preadv) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 0, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 0, 0, (s64)a3); if (oe) return (u64)oe; }
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1755,6 +1744,7 @@ SYSDEF(preadv) {
 
 SYSDEF(pwritev) {
     { s64 pm; if (procfs_mem_hook(c, (int)a0, 1, 1, a1, a2, 0, (s64)a3, 0, &pm)) return (u64)pm; }
+    { s64 oe = ofd_rw_refused((int)a0, 1, 0, (s64)a3); if (oe) return (u64)oe; }
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
     struct iovec iov[XFER_IOV];
     GIovec g[1024];
@@ -1768,7 +1758,10 @@ SYSDEF(pwritev) {
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
-    return xfer_finish(c, &x, pwritev((int)a0, x.iov, x.n, (off_t)a3));
+    ssize_t n;
+    if (!ofd_rw((int)a0, 1, x.iov, x.n, 0, (s64)a3, 0, &n))
+        n = pwritev((int)a0, x.iov, x.n, (off_t)a3);
+    return xfer_finish(c, &x, n);
 }
 
 SYSDEF(lseek) {
@@ -1776,6 +1769,8 @@ SYSDEF(lseek) {
     { s64 pm;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_lseek(c, (int)a0, (s64)a1, (u32)a2, &pm)) return (u64)pm; }
+    /* A description of ours: its own position, never the original's. */
+    { s64 op; if (ofd_any() && ofd_lseek((int)a0, (s64)a1, (u32)a2, &op)) return (u64)op; }
     off_t r = lseek((int)a0, (off_t)(s64)a1, (int)a2);
     return r == (off_t)-1 ? host_err() : (u64)r;
 }
@@ -1900,14 +1895,14 @@ out:;
 
 /* access(2) for a guest whose credentials are the fake ones (--fake-id).
  *
- * The host cannot answer this. Its identity is the emulator's, and the file's
- * owner as the guest sees it is the REMAPPED owner that every stat reports --
- * so a guest that dropped to a non-root fake uid was told it could write files
- * its own model says belong to fake root, and a guest whose fake groups differ
- * from the host's was judged by the wrong triad entirely. The decision is made
- * here against the guest's credentials, the same way exec_perm_check makes it
- * for execve. Fake root's DAC bypass falls out of mode_access_ok rather than
- * being a special case bolted on after the host's answer.
+ * The host cannot answer this: its identity is the emulator's, so a guest
+ * whose fake groups differ from the host's was judged by the wrong triad, and
+ * fake root by none that knows it is root. The decision is made here against
+ * the guest's credentials (sys.h, fake_access_ok, which says which files are
+ * judged by the owner the guest is shown and which by the invoking user's
+ * bits), the same way exec_perm_check makes it for execve. Fake root's DAC
+ * bypass falls out of it rather than being a special case bolted on after the
+ * host's answer.
  *
  * The host is still asked what the guest model cannot know: whether the file is
  * there at all (the stat), and the refusals that are not about ownership -- a
@@ -1925,12 +1920,8 @@ static u64 access_faked(struct Machine *m, const PathPin *p, int mode, int eff) 
     mfd_stat_fixup(m, proc_own_fd_path(p->host), &st);
     Cred cr;
     cred_get(m, &cr);
-    int r = mode_access_ok(eff ? cr.euid : cr.ruid,
-                           eff ? cr.egid : cr.rgid,
-                           cr.groups, cr.ngroups,
-                           vis_uid(m, (u32)st.st_uid, (u32)st.st_mode),
-                           vis_gid(m, (u32)st.st_gid, (u32)st.st_mode),
-                           (u32)st.st_mode, mode);
+    int r = fake_access_ok(m, eff ? cr.euid : cr.ruid, eff ? cr.egid : cr.rgid,
+                           cr.groups, cr.ngroups, &st, mode);
     if (r < 0) return (u64)(s64)r;
     if (access_pinned(p, mode) == 0) return 0;
     return (errno == EACCES || errno == EPERM) ? 0 : host_err();
@@ -1971,7 +1962,23 @@ static u64 access_synth(CPU *c, const char *pcanon, int nofollow, int mode,
                                     (u32)st.st_mode, mode);
 }
 
+/* access(2) for writing under a :ro bind is EROFS once the file's own mode
+ * allows it (do_faccessat) -- which is what `test -w` and a program looking for
+ * a directory it can write to go by; the host sees the writable directory the
+ * bind is made of. Not for a FIFO, a socket or a device: writing to one writes
+ * nothing to the mount. */
+static u64 access_ro(struct Machine *m, const PathPin *p, int mode, u64 ret) {
+    struct stat st;
+    if (ret || !(mode & W_OK) || !pin_ro(m, p)) return ret;
+    if (fstatat(p->dfd, p->name, &st, p->pinned ? AT_SYMLINK_NOFOLLOW : 0) == 0 &&
+        (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode) ||
+         S_ISBLK(st.st_mode)))
+        return 0;
+    return (u64)(s64)-EROFS;
+}
+
 SYSDEF(faccessat) {
+    if ((unsigned)a2 & ~7u) return (u64)(s64)-EINVAL;   /* before the name is read */
     PathPin pin;
     char canon[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, canon);
@@ -1980,6 +1987,7 @@ SYSDEF(faccessat) {
                             : access_host(&pin, (int)a2);
     const char *pcanon = proc_zone_canon(canon, pin.host);
     if (pcanon) ret = access_synth(c, pcanon, 0, (int)a2, 0, ret);
+    ret = access_ro(c->m, &pin, (int)a2, ret);
     path_unpin(&pin);
     return ret;
 }
@@ -1996,7 +2004,8 @@ SYSDEF(faccessat2) {
      * unreadable, silently verified against /dev/null instead, and every
      * InRelease signature came back NO_PUBKEY. */
     unsigned gf = (unsigned)a3;
-    if (gf & ~(unsigned)(G_AT_SYMLINK_NOFOLLOW | G_AT_EACCESS))
+    if (((unsigned)a2 & ~7u) ||
+        (gf & ~(unsigned)(G_AT_SYMLINK_NOFOLLOW | G_AT_EACCESS)))
         return (u64)(s64)-EINVAL;
     PathPin pin;
     char canon[PATH_MAX];
@@ -2015,6 +2024,7 @@ SYSDEF(faccessat2) {
     if (pcanon)
         ret = access_synth(c, pcanon, (gf & G_AT_SYMLINK_NOFOLLOW) != 0, (int)a2,
                            (gf & G_AT_EACCESS) != 0, ret);
+    ret = access_ro(c->m, &pin, (int)a2, ret);
     path_unpin(&pin);
     return ret;
 }
@@ -2164,7 +2174,12 @@ static int proc_keep_name(const char *name) {
         pid = pid * 10 + (*p - '0');
         if (pid > 0x7fffffff) return 1;
     }
-    return pid == (long)getpid() || proctab_has((s32)pid);
+    if (pid == (long)getpid()) return 1;
+    if (!proctab_has((s32)pid)) return 0;
+    /* ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE: the host lists it, but a host that
+     * hides a zombie would not -- the listing's end adds it back, as it does
+     * there (procfs_zombie_dents). */
+    return !(proctab_hide_forced() && proctab_zombie((s32)pid));
 }
 
 /* Splice virtual bind mount points into a directory listing. A --bind (or
@@ -2303,6 +2318,15 @@ SYSDEF(getdents64) {
     u8 *buf = malloc(len ? len : 1);
     if (!buf) return (u64)(s64)-ENOMEM;
 
+    /* A directory the emulator serves for a zombie the host hides: its
+     * backing is empty, and the listing is the view's (sys_procfs.c). */
+    long zres;
+    if (procfs_zdir_dents(c->m, (int)a0, buf, len, &zres)) {
+        if (zres > 0 && copy_to_guest(c, a1, buf, (size_t)zres) < 0) zres = -EFAULT;
+        free(buf);
+        return (u64)(s64)zres;
+    }
+
     /* Identify the fd's directory once, from a single readlink of its host path
      * (guest fd == host fd): its guest path `gdir`, whether it resolved through
      * a -bind (`via_bind`), and whether it is the host /proc passthrough (which
@@ -2416,6 +2440,9 @@ SYSDEF(getdents64) {
     } else {
         n = syscall(SYS_getdents64, (int)a0, buf, len);
     }
+    /* The host's /proc listing is over: the guest's zombies it hides come
+     * after it, as a kernel lists them among the rest (sys_procfs.c). */
+    if (is_proc && n == 0) n = procfs_zombie_dents((int)a0, buf, len);
     if (n < 0) {
         u64 e = host_err();
         if (e == (u64)(s64)-EINVAL && len < asked) e = (u64)(s64)-EFAULT;
@@ -2548,9 +2575,8 @@ SYSDEF(setxattr) {   /* (path, name, value, size, flags) — follow */
     int r = resolve_at_spell(c, G_AT_FDCWD, a0, 0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0            ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : xattr_write(c, spell, -1, !pin.pinned, name, a2, a3, (int)a4);
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret) ret = xattr_write(c, spell, -1, !pin.pinned, name, a2, a3, (int)a4);
     path_unpin(&pin);
     return ret;
 }
@@ -2560,9 +2586,8 @@ SYSDEF(lsetxattr) {  /* (path, name, value, size, flags) — nofollow */
     int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0            ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : xattr_write(c, spell, -1, 0, name, a2, a3, (int)a4);
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret) ret = xattr_write(c, spell, -1, 0, name, a2, a3, (int)a4);
     path_unpin(&pin);
     return ret;
 }
@@ -2579,10 +2604,9 @@ SYSDEF(removexattr) {  /* (path, name) — follow */
     int r = resolve_at_spell(c, G_AT_FDCWD, a0, 0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0                  ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : (pin.pinned ? lremovexattr(spell, name)
-                          : removexattr(spell, name)) < 0 ? host_err() : 0;
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret && (pin.pinned ? lremovexattr(spell, name) : removexattr(spell, name)) < 0)
+        ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -2592,9 +2616,8 @@ SYSDEF(lremovexattr) { /* (path, name) — nofollow */
     int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
-    u64 ret = nn < 0                  ? (u64)(s64)nn
-            : pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : lremovexattr(spell, name) < 0 ? host_err() : 0;
+    u64 ret = nn < 0 ? (u64)(s64)nn : ro_refusal(c->m, &pin);
+    if (!ret && lremovexattr(spell, name) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -2682,6 +2705,13 @@ static const IoctlEnt ioctl_tab[] = {
 
 static int ttyio_force_deny = -1;     /* as tc2_host_lacks below: -1 = knob unread */
 
+/* TCSETSF, tcsetattr(TCSAFLUSH): refused by an older policy on a pty and served
+ * without it (tc_setsf_refused). 1 = not asked of the host any more -- once
+ * that refusal is proved to be about TCSETSF, or forced by
+ * ARM64EMU_TCSETSF_FORCE_DENY; -1 = the knob is not read yet. */
+#define TC_SETSF 0x5404u
+static int tcsf_host_lacks = -1;
+
 /* What a descriptor is, as far as answering a refused ioctl goes. A pty slave
  * is any of the UNIX98 slave majors (136..143, the kernel's
  * UNIX98_PTY_SLAVE_MAJOR + UNIX98_PTY_MAJOR_COUNT): the ptys an app has. */
@@ -2725,6 +2755,11 @@ static int pts_policy_allows(u32 cmd) {
  * the policy's EACCES. Only for a descriptor the command could reach at all:
  * one that is not open, or open O_PATH, is the host's EBADF either way. */
 static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
+    if (cmd == TC_SETSF &&
+        PROBE_ONCE(tcsf_host_lacks, getenv("ARM64EMU_TCSETSF_FORCE_DENY") != NULL) > 0) {
+        errno = EACCES;
+        return -1;
+    }
     if (kind != IOK_FILE &&
         PROBE_ONCE(ttyio_force_deny, getenv("ARM64EMU_TTYIOCTL_FORCE_DENY") != NULL) > 0) {
         int fl = fcntl(fd, F_GETFL);
@@ -2739,6 +2774,7 @@ static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
 }
 
 static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret);
+static int tc_setsf_refused(int fd, unsigned long arg, u64 *ret);
 
 /* What the host's refusal (errno) of `cmd` with `arg` -- the very argument the
  * host was handed -- is to the guest: see above. */
@@ -2752,6 +2788,7 @@ static u64 ioctl_refused(int fd, u32 cmd, int kind, unsigned long arg) {
     int fdk = fd_kind(fd);
     if (!fd_answers(fdk, kind)) return (u64)(s64)-ENOTTY;
     u64 ret;
+    if (cmd == TC_SETSF && tc_setsf_refused(fd, arg, &ret)) return ret;
     if (fdk == FDK_PTS && pts_refused(fd, cmd, arg, &ret)) return ret;
     return (u64)(s64)-EACCES;
 }
@@ -2786,9 +2823,11 @@ static u64 ioctl_refused(int fd, u32 cmd, int kind, unsigned long arg) {
  * termios2 (it worked on the same descriptor) is remembered, and the
  * remaining calls go straight to the fallback instead of being denied -- and
  * logged by the policy -- every time. ARM64EMU_TERMIOS2_FORCE_DENY forces the tier
- * on any host. */
+ * on any host. TCSETSF2 falls back to TCSETSF, which an older policy refuses
+ * as well, and which is then served in turn (tc_setsf_refused). */
 #define TC_GETS    0x5401u
 #define TC_SETS    0x5402u
+#define TC_SETSW   0x5403u
 #define TC_GETS2   0x802c542au
 #define TC_SETS2   0x402c542bu
 #define TC_SETSW2  0x402c542cu
@@ -2898,8 +2937,10 @@ static u64 tty_termios2(CPU *c, int fd, u32 cmd, u64 gp) {
             memcpy(&ispeed, buf + 36, 4);
             memcpy(&ospeed, buf + 40, 4);
             u32 hcmd = TC_SETS + (cmd - TC_SETS2);          /* TCSETS, TCSETSW, TCSETSF */
-            if (ioctl_host(fd, hcmd, (unsigned long)buf, IOK_TTY) < 0)
-                return ioctl_refused(fd, hcmd, IOK_TTY, (unsigned long)buf);
+            if (ioctl_host(fd, hcmd, (unsigned long)buf, IOK_TTY) < 0) {
+                u64 rr = ioctl_refused(fd, hcmd, IOK_TTY, (unsigned long)buf);
+                if (rr) return rr;                          /* TCSETSF may be served */
+            }
             if (((cflag & TC_CBAUD) == TC_BOTHER ||
                  ((cflag >> TC_IBSHIFT) & TC_CBAUD) == TC_BOTHER) && (key = tc_key(fd)))
                 tc_shadow_put(key, ispeed, ospeed);
@@ -2997,7 +3038,8 @@ static u64 tty_tiocgsid(CPU *c, int fd, u64 gp) {
  *   - TIOCNOTTY: ENOTTY unless the slave is the caller's controlling terminal,
  *     which TIOCGPGRP tells (the kernel's own test). Nothing else can take a
  *     controlling terminal away, so on the caller's own it stays refused.
- * TIOCGSID and the termios2 commands have fallbacks of their own, above. */
+ * TIOCGSID and the termios2 commands have fallbacks of their own, above, and so
+ * has TCSETSF, which an older policy leaves off the list (tc_setsf_refused). */
 #define TC_FLSH      0x540bu
 #define TC_FLSH_NONE 0x7fffffffUL   /* no queue: TCIFLUSH 0, TCOFLUSH 1, TCIOFLUSH 2 */
 #define TC_CLOCAL    0x800u         /* c_cflag (asm-generic 0004000, as everywhere) */
@@ -3005,6 +3047,39 @@ static u64 tty_tiocgsid(CPU *c, int fd, u64 gp) {
 #define TC_CC        17             /* c_cc's offset in the 36-byte termios */
 #define TC_VSTART    8
 #define TC_VSTOP     9
+
+/* A refused TCSETSF, tcsetattr(TCSAFLUSH), with `arg` the termios handed to the
+ * host (0: the guest's could not be read). Android 8's policy lets TCSETS,
+ * TCSETSW and TCFLSH through on a pty and refuses this one (measured on a 3.18
+ * device), which every password prompt asks for, and which TCSETSF2 falls back
+ * to where termios2 is refused too. The kernel's TCSETSF is TCSETSW's wait for
+ * the output to drain, then an input flush, then the change; on a pty slave,
+ * the only terminal such a policy is about, there is no output queue to wait
+ * for, and it is served as TCFLSH(TCIFLUSH) and then TCSETSW -- on a
+ * descriptor that TCGETS shows to be a terminal, whose answer is the guest's
+ * otherwise (EBADF, ENOTTY, or the refusal), as the kernel says it before it
+ * reads the termios. The pair working is the proof that the refusal is about
+ * TCSETSF, and the host is not asked again (tcsf_host_lacks), as the native
+ * tier does (native/monitor/tty.c). */
+static int tc_setsf_refused(int fd, unsigned long arg, u64 *ret) {
+    u8 t[IOC_TERMIOS_SZ];
+    if (ioctl_host(fd, TC_GETS, (unsigned long)t, IOK_TTY) < 0) {
+        *ret = (u64)(s64)-errno;
+        return 1;
+    }
+    if (!arg) {
+        *ret = (u64)(s64)-EFAULT;
+        return 1;
+    }
+    if (ioctl_host(fd, TC_FLSH, 0 /* TCIFLUSH */, IOK_TTY) < 0 ||
+        ioctl_host(fd, TC_SETSW, arg, IOK_TTY) < 0) {
+        *ret = (u64)(s64)-errno;
+        return 1;
+    }
+    __atomic_store_n(&tcsf_host_lacks, 1, __ATOMIC_RELAXED);
+    *ret = 0;
+    return 1;
+}
 
 /* tty_check_change, as TCSBRK and TCXONC make it: 0 when it passes, else its
  * answer -- EIO for an orphaned group, or the SIGTTOU it sent the caller's. */
@@ -3120,6 +3195,11 @@ static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
  * descriptor, or clone a memfd's content OUT into a file, where a kernel
  * answers EXDEV/EOPNOTSUPP (neither procfs nor shmem has remap_file_range).
  *
+ * A kernel memfd is decided here too. Android's policy refuses the ioctl on
+ * one with EACCES whatever the other file is (a Galaxy S7's and a Pixel 5's,
+ * measured), where the kernel's answer is known: shmem, one superblock for
+ * every memfd, and no remap_file_range.
+ *
  * Decided here, in do_clone_file_range's order and only when one of the two
  * is such an object -- a pair of the host's own files is the host's call:
  *   1. the two on different superblocks: EXDEV, before anything is asked
@@ -3129,16 +3209,50 @@ static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
  *      O_APPEND, else EBADF -- a view's mode is the one the guest opened it
  *      in (PfFd.acc), a tier memfd's is its own descriptor's;
  *   3. no remap_file_range on the filesystem: EOPNOTSUPP.
- * A source that is not open is EBADF (fdget) ahead of all three, and that is
- * what the host answers for it whatever the destination is. */
+ * A source that is not open is EBADF (fdget) ahead of all three, which the
+ * caller has answered: the host's answer for it is not always that -- a
+ * kernel before 4.5 never looks, and Android's SELinux policy refuses an
+ * ioctl outside its whitelist (EACCES) before the kernel does. */
+/* ...and every pair on a host kernel before 4.5, which has no FICLONE of its
+ * own: the number is btrfs's private ioctl there, and any other file answers
+ * ENOTTY, where a later kernel takes the call for every file in the VFS
+ * (vfs_clone_file_range) and refuses it in the order above -- different
+ * superblocks EXDEV; then generic_file_rw_checks, a directory EISDIR and
+ * anything else that is not a regular file EINVAL, and the modes EBADF;
+ * then EOPNOTSUPP, for a filesystem that cannot remap, which every one but
+ * btrfs is there, and btrfs would have answered for itself. The source is
+ * known to be open. */
+static s64 reflink_pre45(int dst, int src) {
+    struct stat ds, ss;
+    if (fstat(dst, &ds) < 0 || fstat(src, &ss) < 0) return -EBADF;
+    if (ds.st_dev != ss.st_dev) return -EXDEV;
+    if (S_ISDIR(ss.st_mode) || S_ISDIR(ds.st_mode)) return -EISDIR;
+    if (!S_ISREG(ss.st_mode) || !S_ISREG(ds.st_mode)) return -EINVAL;
+    int dfl = fd_getfl(dst), sfl = fd_getfl(src);
+    if (dfl < 0 || sfl < 0) return -EBADF;
+    if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY || (dfl & O_APPEND))
+        return -EBADF;
+    return -EOPNOTSUPP;
+}
+
 static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
     int dacc = 0, sacc = 0;
     int dsyn = procfs_fd_synth(c->m, dst, &dacc);
     int ssyn = procfs_fd_synth(c->m, src, &sacc);
     int dm = !dsyn && mfd_resolve(c, dst, NULL, NULL, NULL) >= 0;
     int sm = !ssyn && mfd_resolve(c, src, NULL, NULL, NULL) >= 0;
-    if (!dsyn && !ssyn && !dm && !sm) return 0;
-    if (fcntl(src, F_GETFD) < 0) return 0;              /* EBADF, from the host */
+    /* A description of ours is the host's own file -- a memfd, which no
+     * filesystem it shares a superblock with can clone -- under a mode the
+     * host does not know (sys_ofd.c): the host would answer for the
+     * original's. */
+    int dt = ofd_any() && ofd_acc(dst) >= 0, st = ofd_any() && ofd_acc(src) >= 0;
+    int dk = !dsyn && !dm && mfd_kernel(dst), sk = !ssyn && !sm && mfd_kernel(src);
+    if (!dsyn && !ssyn && !dm && !sm && !dt && !st && !dk && !sk) return 0;
+    if (!dsyn && !ssyn && !dm && !sm) {
+        struct stat dsb, ssb;
+        if (fstat(dst, &dsb) < 0 || fstat(src, &ssb) < 0) return 0;
+        if (dsb.st_dev != ssb.st_dev) { *ret = (u64)(s64)-EXDEV; return 1; }
+    }
     /* One side a view, the other a host file: on the host's procfs it shares
      * the view's superblock (a passthrough /proc file), anywhere else not. */
     int dp = dsyn, sp = ssyn;
@@ -3147,9 +3261,9 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
         sp = 1;
     if (sp && !dp && !dm && fstatfs(dst, &fs) == 0 && fs.f_type == 0x9fa0)
         dp = 1;
-    if (dp != sp || dm != sm) { *ret = (u64)(s64)-EXDEV; return 1; }
-    int dfl = dsyn ? dacc : fcntl(dst, F_GETFL);
-    int sfl = ssyn ? sacc : fcntl(src, F_GETFL);
+    if (dp != sp || (dm || dk) != (sm || sk)) { *ret = (u64)(s64)-EXDEV; return 1; }
+    int dfl = dsyn ? dacc : fd_getfl(dst);
+    int sfl = ssyn ? sacc : fd_getfl(src);
     if (dfl < 0 || sfl < 0) return 0;
     if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY ||
         (dfl & O_APPEND))
@@ -3246,10 +3360,15 @@ SYSDEF(ioctl) {
         u64 fr[4] = { a2, 0, 0, 0 };
         if (cmd == 0x4020940D && copy_from_guest(c, fr, a2, sizeof fr) < 0)
             return (u64)(s64)-EFAULT;
+        /* fdget of the source: no descriptor, or an O_PATH one. */
+        int sfl = fcntl((int)(u32)fr[0], F_GETFL);
+        if (sfl < 0 || (sfl & O_PATH)) return (u64)(s64)-EBADF;
         u64 ret;
         if (reflink_denied(c, (int)a0, (int)(u32)fr[0], &ret)) return ret;
         int r = cmd == 0x40049409 ? ioctl((int)a0, cmd, (unsigned long)a2)
                                   : ioctl((int)a0, cmd, fr);
+        if (r < 0 && errno == ENOTTY)          /* a kernel before 4.5 */
+            return (u64)reflink_pre45((int)a0, (int)(u32)fr[0]);
         if (r < 0) return host_err();
         /* A whole-file clone makes the destination the source's size, which
          * can shrink it under a mapping of it, exactly as ftruncate can: the
@@ -3315,6 +3434,20 @@ SYSDEF(ioctl) {
      * would count the bytes queued on it. */
     if ((cmd == TC_FIONREAD || cmd == TC_OUTQ) && nl_is_fd(c->m, (int)a0))
         return (u64)(s64)-ENOTTY;
+    /* A description of ours: FIONREAD of a regular file is what is left past
+     * the position (do_vfs_ioctl), its own and not the original's. */
+    if (cmd == TC_FIONREAD && ofd_any()) {
+        s64 p;
+        void *h;
+        if (ofd_pos_take((int)a0, &p, &h)) {
+            struct stat st;
+            int sr = fstat((int)a0, &st);
+            ofd_pos_give(h, p, 0);
+            if (sr < 0) return host_err();
+            s32 v = (s32)((s64)st.st_size - p);
+            return copy_to_guest(c, a2, &v, sizeof v) < 0 ? (u64)(s64)-EFAULT : 0;
+        }
+    }
     if (cmd == TC_GETS2 || cmd == TC_SETS2 || cmd == TC_SETSW2 || cmd == TC_SETSF2)
         return tty_termios2(c, (int)a0, cmd, a2);
     if (cmd == TC_GSID) return tty_tiocgsid(c, (int)a0, a2);
@@ -3392,6 +3525,43 @@ static s32 owner_view(s32 id, int pgrp) {
     return proctab_pgrp_visible(id) ? id : 0;
 }
 
+/* What an owner of no task reads back as: a kernel from 4.19 on keeps the
+ * type it was set with apart from the task, and one never set at all is
+ * PIDTYPE_PID, which F_GETOWN_EX names F_OWNER_TID -- {0, 0}. An older one
+ * (3.18) stored a thread owner as PIDTYPE_MAX and a process's as PIDTYPE_PID,
+ * so the owner never set reads {F_OWNER_PID, 0} there, the same as one set
+ * to no process with F_SETOWN(0). Every owner that names a task reads the
+ * same on both. So on such a host the two types are swapped wherever the pid
+ * is 0, both ways: a guest's {PID, 0} is set as the host's {TID, 0} and read
+ * back from it, a guest's {TID, 0} as the host's {PID, 0} -- and the owner
+ * never set, the host's {PID, 0}, reads as a 4.19 kernel's {TID, 0}. Asked
+ * once, of a pipe no one has set an owner on. */
+#ifdef F_SETOWN_EX
+static int owner_zero_swapped(void) {
+    static int on = -1;
+    return PROBE_ONCE(on, ({
+        int v = 0, p[2];
+        fdwin_enter();   /* the probe pipe: ours, briefly (machine.h) */
+        if (pipe(p) == 0) {
+            struct f_owner_ex ex = { 0, 0 };
+            if (fcntl(p[0], F_GETOWN_EX, &ex) == 0 && ex.pid == 0 &&
+                ex.type == F_OWNER_PID)
+                v = 1;
+            close(p[0]);
+            close(p[1]);
+        }
+        fdwin_leave();
+        v;
+    }));
+}
+/* The swap, for a type of F_OWNER_TID (0) or F_OWNER_PID (1) with pid 0. */
+static s32 owner_zero_type(s32 type, s32 pid) {
+    if (pid || (type != F_OWNER_TID && type != F_OWNER_PID) || !owner_zero_swapped())
+        return type;
+    return type == F_OWNER_TID ? F_OWNER_PID : F_OWNER_TID;
+}
+#endif
+
 static int owner_allowed(s32 id, int pgrp) {
     if (!id) return 1;                       /* clear */
     if (id < 0) {
@@ -3421,6 +3591,9 @@ static int owner_allowed(s32 id, int pgrp) {
 SYSDEF(fcntl) {
     int fd = (int)a0, cmd = (int)a1;
     if (path_held(fd)) return (u64)(s64)-EBADF;   /* not the guest's */
+    /* A description of ours (sys_ofd.c): F_GETFL and F_SETFL are its own
+     * flags, never the original's, and F_ADD_SEALS needs it writable. */
+    { u64 or_; if (ofd_any() && ofd_fcntl(fd, cmd, a2, &or_)) return or_; }
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
@@ -3478,6 +3651,15 @@ SYSDEF(fcntl) {
             struct flock fl = { .l_type = l_type, .l_whence = l_whence,
                                 .l_start = (off_t)l_start, .l_len = (off_t)l_len,
                                 .l_pid = l_pid };
+            /* check_fmode_for_setlk: a read lock needs the description open
+             * for reading, a write lock for writing -- a description of ours
+             * answers for its own mode. */
+            if (cmd != 5 && cmd != 36 && ofd_any()) {
+                int acc = ofd_acc(fd);
+                if ((l_type == F_RDLCK && acc == O_WRONLY) ||
+                    (l_type == F_WRLCK && acc == O_RDONLY))
+                    return (u64)(s64)-EBADF;
+            }
             int hcmd;
             switch (cmd) {
                 case 5: hcmd = F_GETLK;  break;
@@ -3523,12 +3705,12 @@ SYSDEF(fcntl) {
                 memcpy(&type, gex + 0, 4); memcpy(&pid, gex + 4, 4);
                 /* F_OWNER_PGRP is 2; TID and PID name a task. */
                 if (!owner_allowed(pid, type == 2)) return (u64)(s64)-ESRCH;
-                ex.type = type; ex.pid = pid;
+                ex.type = owner_zero_type(type, pid); ex.pid = pid;
             }
             int r = fcntl(fd, cmd == 15 ? F_SETOWN_EX : F_GETOWN_EX, &ex);
             if (r < 0) return host_err();
             if (cmd == 16) {
-                type = (s32)ex.type;
+                type = owner_zero_type((s32)ex.type, (s32)ex.pid);
                 pid = owner_view((s32)ex.pid, type == 2);
                 memcpy(gex + 0, &type, 4); memcpy(gex + 4, &pid, 4);
                 if (copy_to_guest(c, a2, gex, sizeof gex) < 0) return (u64)(s64)-EFAULT;
@@ -3558,6 +3740,12 @@ SYSDEF(fcntl) {
         /* Async-I/O ownership: an id the guest supplies, contained as above. */
         case 8: {   /* F_SETOWN */
             if (!owner_allowed((s32)a2, 0)) return (u64)(s64)-ESRCH;
+#ifdef F_SETOWN_EX
+            if (!(s32)a2 && owner_zero_swapped()) {   /* {PID, 0}: see above */
+                struct f_owner_ex ex = { F_OWNER_TID, 0 };
+                return fcntl(fd, F_SETOWN_EX, &ex) < 0 ? host_err() : 0;
+            }
+#endif
             int r = fcntl(fd, F_SETOWN, (int)a2);
             return r < 0 ? host_err() : (u64)r;
         }
@@ -3735,6 +3923,14 @@ SYSDEF(fchdir) {
      * directory (the old root, stacked on the new one), not the path it was
      * opened under, so this is the one reader that skips the remembered name
      * (dirfd_mount_path). */
+    /* A directory the emulator serves for a zombie the host hides
+     * (sys_procfs.c) has nothing the host can move into -- its backing is an
+     * unlinked stand-in, and every relative name would be asked of that --
+     * so it answers as a chdir to its name does on such a host: ENOENT. */
+    {
+        char zname[PATH_MAX];
+        if (procfs_fd_dirname(c->m, (int)a0, zname)) return (u64)(s64)-ENOENT;
+    }
     task_lock();   /* the move and the published copy, one step (chdir) */
     if (fchdir((int)(s32)a0) < 0) {
         u64 e = host_err();
@@ -3948,7 +4144,7 @@ SYSDEF(mount) {
     if (!strcmp(fstype, "tmpfs") || !strcmp(fstype, "ramfs")) {
         char backing[PATH_MAX];
         if (!tisdir) return (u64)(s64)-ENOTDIR;
-        r = tmpfs_dir_new(m, backing);
+        r = tmpfs_dir_new(backing);
         if (r < 0) return (u64)(s64)r;
         /* mode= from the option string, like the kernel's tmpfs parser; the
          * default matches the kernel's (0755, not the /tmp 01777 an fstab sets). */
@@ -4056,28 +4252,38 @@ SYSDEF(umount2) {
     return (u64)(s64)bind_remove(m, canon);
 }
 
-/* What a create (mkdir, mknod, symlink, link) is told on a read-only mount.
- * The kernel's filename_create looks the name up BEFORE it gives up on the
- * mount -- "don't fail immediately if it's r/o, at least try to report other
- * errors" -- so a name that is already there is EEXIST and only a free one is
- * EROFS. Callers lean on the difference: bubblewrap mkdir()s every mount point
- * and tolerates EEXIST, so --ro-bind / / --tmpfs /tmp died of the EROFS on a
- * /tmp that was there. Takes the pin of the new name; returns -errno. */
-static u64 ro_create_err(const PathPin *pin) {
+/* What a create (mkdir, mknod, symlink, link, an AF_UNIX bind) is told on a
+ * read-only mount. The kernel's filename_create looks the name up BEFORE it
+ * gives up on the mount -- "don't fail immediately if it's r/o, at least try
+ * to report other errors" -- so a name that is already there is EEXIST, one
+ * that cannot be looked up is the lookup's error, a free one with a slash
+ * after it is ENOENT to every call but mkdir, and only what is left is EROFS.
+ * Callers lean on the difference: bubblewrap mkdir()s every mount point and
+ * tolerates EEXIST, so --ro-bind / / --tmpfs /tmp died of the EROFS on a /tmp
+ * that was there. Takes the pin of the new name; returns -errno. */
+static u64 ro_create_err(const PathPin *pin, int slash, int dir) {
     struct stat st;
-    return fstatat(pin->dfd, pin->name, &st, AT_SYMLINK_NOFOLLOW) == 0
-               ? (u64)(s64)-EEXIST : (u64)(s64)-EROFS;
+    if (fstatat(pin->dfd, pin->name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return (u64)(s64)-EEXIST;
+    return errno != ENOENT ? host_err()
+         : slash && !dir   ? (u64)(s64)-ENOENT : (u64)(s64)-EROFS;
 }
 
-/* The name a create (mkdir, mknod, symlink, link's new name) or a rename's
- * target is handed to the host under: the pin names a bare final component,
- * and a trailing slash on the guest's spelling is a statement the kernel
- * acts on there (filename_create: EEXIST for a name that is there, ENOENT
- * for one that is not unless the call is mkdir; do_renameat2: ENOTDIR for a
- * source that is no directory), which the slash-less name lost -- the link or
- * the rename was made. These calls never follow the final component
- * (PATH_CREATE_NAME), with the slash or without, so the slash is put back and
- * the host kernel applies the rule in its own order. `buf` is >= PATH_MAX. */
+u64 ro_create_refusal(struct Machine *m, const PathPin *pin, int slash, int dir) {
+    return host_ro(m, pin->host) ? ro_create_err(pin, slash, dir) : 0;
+}
+
+/* The name a create (mkdir, mknod, symlink, link's new name), a removal or
+ * either end of a rename is handed to the host under: the pin names a bare
+ * final component, and a trailing slash on the guest's spelling is a statement
+ * the kernel acts on there (filename_create: EEXIST for a name that is there,
+ * ENOENT for one that is not unless the call is mkdir; do_renameat2, do_rmdir:
+ * ENOTDIR for what is no directory, a link to one included), which the
+ * slash-less name lost -- the link or the rename was made. These calls never
+ * follow the final component (PATH_CREATE_NAME), with the slash or without, so
+ * the slash is put back and the host kernel applies the rule in its own order:
+ * followed, rmdir("link/") removed the directory the link led to, and
+ * rename("link/", x) moved it. `buf` is >= PATH_MAX. */
 static const char *pin_host_name(CPU *c, u64 path_va, const PathPin *p, char *buf) {
     char g[PATH_MAX];
     long n = copy_str_from_guest(c, g, path_va, sizeof g);
@@ -4091,11 +4297,20 @@ static const char *pin_host_name(CPU *c, u64 path_va, const PathPin *p, char *bu
 }
 
 SYSDEF(mknodat) {
+    /* may_mknod, ahead of the name: no directory is made this way, and a type
+     * that is none is refused. */
+    unsigned type = (unsigned)a2 & S_IFMT;
+    if (type == S_IFDIR) return (u64)(s64)-EPERM;
+    if (type && type != S_IFREG && type != S_IFIFO && type != S_IFSOCK &&
+        type != S_IFCHR && type != S_IFBLK)
+        return (u64)(s64)-EINVAL;
     PathPin pin;
     char hname[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { u64 e = ro_create_err(&pin); path_unpin(&pin); return e; }
+    const char *hn = pin_host_name(c, a1, &pin, hname);
+    u64 ro = ro_create_refusal(c->m, &pin, hn == hname, 0);
+    if (ro) { path_unpin(&pin); return ro; }
     /* Pass the guest-supplied dev straight to the raw host syscall: it is
      * already in the kernel's major:minor encoding, and glibc's mknod()
      * wrapper would re-encode it. Unprivileged callers (this emulator) can
@@ -4103,8 +4318,7 @@ SYSDEF(mknodat) {
      * nodes fail with EPERM, exactly as on a real unprivileged host. */
     /* mknod never follows a final symlink, so the pinned parent is the whole
      * guarantee. */
-    u64 ret = syscall(SYS_mknodat, pin.dfd, pin_host_name(c, a1, &pin, hname),
-                      (unsigned)a2, (unsigned)a3) < 0
+    u64 ret = syscall(SYS_mknodat, pin.dfd, hn, (unsigned)a2, (unsigned)a3) < 0
                   ? host_err() : 0;
     path_unpin(&pin);
     return ret;
@@ -4115,9 +4329,9 @@ SYSDEF(mkdirat) {
     char hname[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
-            : mkdirat(pin.dfd, pin_host_name(c, a1, &pin, hname), (mode_t)a2) < 0
-                  ? host_err() : 0;
+    u64 ret = ro_create_refusal(c->m, &pin, 0, 1);   /* (a slash is mkdir's to have) */
+    if (!ret && mkdirat(pin.dfd, pin_host_name(c, a1, &pin, hname), (mode_t)a2) < 0)
+        ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -4138,12 +4352,104 @@ static int last_kind(CPU *c, u64 path_va) {
     return !strcmp(base, ".") ? LAST_IS_DOT : !strcmp(base, "..") ? LAST_IS_DOTDOT : LAST_NAME;
 }
 
+/* What removing a mount point is told, or 0 for a name that is none. What the
+ * resolver makes of one is the mount's root, which to the host is an ordinary
+ * directory of somebody else's: rmdir("/media") removed the one that was bound
+ * there, where the kernel answers EBUSY (do_rmdir's and do_unlinkat's order).
+ * `slash`: the guest wrote one after the name. */
+static int mount_point_unlink_err(struct Machine *m, const PathPin *p, const char *canon,
+                                  int slash, int rmdir) {
+    char dir[PATH_MAX];
+    struct stat st;
+    if (!path_mount_point(m, canon, dir)) return 0;
+    if (host_ro(m, dir)) return -EROFS;
+    if (fstatat(p->dfd, p->name, &st, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
+    if (S_ISDIR(st.st_mode)) return rmdir ? -EBUSY : -EISDIR;
+    return rmdir || slash ? -ENOTDIR : -EBUSY;
+}
+
+/* A rename with a mount point at either end: 1 with the answer in *ret, in
+ * do_renameat2's order; 0 where neither is one. */
+static int rename_mount_point(struct Machine *m, const PathPin *p1, const char *canon1,
+                              const PathPin *p2, const char *canon2, unsigned fl, int *ret) {
+    char d1[PATH_MAX], d2[PATH_MAX];
+    int mp1 = path_mount_point(m, canon1, d1), mp2 = path_mount_point(m, canon2, d2);
+    if (!mp1 && !mp2) return 0;
+    int ro1 = host_ro(m, mp1 ? d1 : p1->host), ro2 = host_ro(m, mp2 ? d2 : p2->host);
+    struct stat s1, s2;
+    int e1 = fstatat(p1->dfd, p1->name, &s1, AT_SYMLINK_NOFOLLOW) < 0 ? -errno : 0;
+    int e2 = fstatat(p2->dfd, p2->name, &s2, AT_SYMLINK_NOFOLLOW) < 0 ? -errno : 0;
+    int noreplace = fl & 1, exch = fl & 2;
+    *ret = ro1 && ro2                ? -EROFS
+         : ro1 || ro2                ? -EXDEV
+         : e1                        ? e1
+         : e2 && e2 != -ENOENT       ? e2
+         : !e2 && noreplace          ? -EEXIST
+         : e2 && exch                ? -ENOENT
+         : !strcmp(canon1, canon2)   ? 0
+         : !e2 && !exch && S_ISDIR(s1.st_mode) != S_ISDIR(s2.st_mode)
+                                     ? (S_ISDIR(s1.st_mode) ? -ENOTDIR : -EISDIR)
+                                     : -EBUSY;
+    return 1;
+}
+
+/* Removing a name from a process's own /proc directories -- /proc/<pid>, a
+ * thread's /proc/<pid>/task/<tid>, and the fd directory of either -- is EPERM
+ * from 4.19 on (4.19, 5.15 and 7.0 measured), for any caller, ahead of the
+ * directory's permission; 3.18 asks the permission and answers EACCES.
+ * Everywhere else in /proc both answer EACCES. The guest's kernel is a 6.x,
+ * so on such a host an EACCES out of one of those directories is told as
+ * EPERM. `dfd` and `name` are what the host was asked; the name's directory
+ * is looked at only once the host has refused. */
+static int proc_pid_dir_name(const char *t) {
+    if (strncmp(t, "/proc/", 6)) return 0;
+    const char *p = t + 6;
+    for (int part = 0; part < 2; part++) {   /* <pid>, then task/<tid> */
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        if (!*p || !strcmp(p, "/fd")) return 1;
+        if (part || strncmp(p, "/task/", 6)) return 0;
+        p += 6;
+    }
+    return 0;
+}
+static int proc_pid_dir_eperm(int dfd, const char *name) {
+    const char *slash = strrchr(name, '/');
+    char dir[PATH_MAX];
+    int pd = dfd, own = -1, hit = 0;
+    if (slash) {
+        size_t n = slash == name ? 1 : (size_t)(slash - name);
+        if (n >= sizeof dir) return 0;
+        memcpy(dir, name, n);
+        dir[n] = 0;
+    }
+    fdwin_enter();   /* the name's directory: ours, briefly (machine.h) */
+    if (slash && (pd = own = openat(dfd, dir, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0) {
+        fdwin_leave();
+        return 0;
+    }
+    struct statfs fs;
+    if (fstatfs(pd, &fs) == 0 && fs.f_type == 0x9fa0 /* PROC_SUPER_MAGIC */) {
+        char link[64], t[PATH_MAX];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", pd);
+        ssize_t k = readlink(link, t, sizeof t - 1);
+        if (k > 0) {
+            t[k] = 0;
+            hit = proc_pid_dir_name(t);
+        }
+    }
+    if (own >= 0) close(own);
+    fdwin_leave();
+    return hit;
+}
+
 SYSDEF(unlinkat) {
     /* The one flag, judged before the name is even read (sys_unlinkat). A
      * stray bit used to be ignored and the file removed all the same. */
     if ((unsigned)a2 & ~(unsigned)G_AT_REMOVEDIR) return (u64)(s64)-EINVAL;
     PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
+    char hname[PATH_MAX], canon[PATH_MAX];
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, canon);
     if (r < 0) return (u64)(s64)r;
     int flags = ((unsigned)a2 & G_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
     /* A final component that is no name is refused once its parent is found
@@ -4158,7 +4464,20 @@ SYSDEF(unlinkat) {
         return (u64)(s64)(!flags ? -EISDIR : lk == LAST_IS_DOTDOT ? -ENOTEMPTY
                           : lk == LAST_IS_DOT ? -EINVAL : -EBUSY);
     }
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    const char *hn = pin_host_name(c, a1, &pin, hname);
+    if ((r = mount_point_unlink_err(c->m, &pin, canon, hn == hname, flags)) < 0) {
+        path_unpin(&pin);
+        return (u64)(s64)r;
+    }
+    if (host_ro(c->m, pin.host)) {
+        /* The mount is asked about before the name is looked for: EROFS even
+         * for one that is not there, once its directory may be searched. */
+        int e = pin.pinned && faccessat(pin.dfd, ".", F_OK, 0) < 0 && errno == EACCES &&
+                        !fake_root(c->m)
+                    ? EACCES : EROFS;
+        path_unpin(&pin);
+        return (u64)(s64)-e;
+    }
 #ifdef L2S_ENABLED
     /* A name of a group (ours or proot's) takes one off the count when it
      * goes -- after it is gone, never before -- and the last takes the data
@@ -4168,8 +4487,10 @@ SYSDEF(unlinkat) {
     if (c->m->link2symlink && !flags && pin.pinned)
         isl = l2s_resolve(pin.host, data, sizeof data, &count) == 1;
 #endif
-    int ur = unlinkat(pin.dfd, pin.name, flags);   /* never follows a symlink */
+    int ur = unlinkat(pin.dfd, hn, flags);
     u64 e = ur < 0 ? host_err() : 0;
+    if (ur < 0 && e == (u64)(s64)-EACCES && proc_pid_dir_eperm(pin.dfd, hn))
+        e = (u64)(s64)-EPERM;
     path_unpin(&pin);
 #ifdef L2S_ENABLED
     /* A group whose data is on a :ro bind loses a writable name and keeps its
@@ -4207,14 +4528,18 @@ struct l2s_rn {
 };
 
 static int l2s_rename_pre(struct Machine *m, const PathPin *p1, const PathPin *p2,
-                          unsigned rfl, struct l2s_rn *rn, u64 *ret) {
+                          int slash, unsigned rfl, struct l2s_rn *rn, u64 *ret) {
     rn->dec = rn->fix = rn->fix_back = 0;
     if (!m->link2symlink || !p1->pinned || !p2->pinned || !strcmp(p1->host, p2->host))
         return 0;
     const char *srch = p1->host, *dsth = p2->host;
     int exch = (rfl & 2 /*RENAME_EXCHANGE*/) != 0;
+    /* A slash after either name of a rename of a file is ENOTDIR, the host's
+     * to answer, and a directory is nothing of a group's: only an exchange
+     * has a file opposite one. */
+    if (slash && !exch) return 0;
     int dst_l2s = l2s_resolve(dsth, rn->data, sizeof rn->data, &rn->cnt) == 1;
-    if (dst_l2s && !(rfl & ~2u) &&
+    if (dst_l2s && !slash && !(rfl & ~2u) &&
         l2s_resolve(srch, rn->sdata, sizeof rn->sdata, NULL) == 1 &&
         !strcmp(rn->sdata, rn->data)) {
         *ret = 0;
@@ -4269,33 +4594,43 @@ static int dirfd_of_two(int dirfd) {
     return dirfd >= 0 && fcntl(dirfd, F_GETFD) < 0 && errno == EBADF ? -1 : dirfd;
 }
 
+/* A rename with an end under a :ro bind: EROFS where both are, and EXDEV where
+ * one is, which is then on another mount than the other. The kernel asks that
+ * first, and mv(1) goes on to copy for it and gives up at an EROFS. */
+static int rename_ro_err(struct Machine *m, const char *h1, const char *h2) {
+    int ro1 = host_ro(m, h1), ro2 = host_ro(m, h2);
+    return ro1 && ro2 ? -EROFS : ro1 || ro2 ? -EXDEV : 0;
+}
+
 SYSDEF(renameat) {
     PathPin p1, p2;
+    char canon1[PATH_MAX], canon2[PATH_MAX];
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, 0)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
+    if (rename_mount_point(c->m, &p1, canon1, &p2, canon2, 0, &r) ||
+        (r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EROFS;
+        return (u64)(s64)r;
     }
+    char hn1[PATH_MAX], hn2[PATH_MAX];
+    const char *n1 = pin_host_name(c, a1, &p1, hn1), *n2 = pin_host_name(c, a3, &p2, hn2);
 #ifdef L2S_ENABLED
     struct l2s_rn rn;
     u64 lret;
-    if (l2s_rename_pre(c->m, &p1, &p2, 0, &rn, &lret)) {
+    if (l2s_rename_pre(c->m, &p1, &p2, n1 == hn1 || n2 == hn2, 0, &rn, &lret)) {
         path_unpin(&p1); path_unpin(&p2);
         return lret;
     }
 #endif
-    char dname[PATH_MAX];
-    int rr = renameat(p1.dfd, p1.name, p2.dfd,             /* follows neither end */
-                      pin_host_name(c, a3, &p2, dname));
+    int rr = renameat(p1.dfd, n1, p2.dfd, n2);             /* follows neither end */
     u64 e = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
 #ifdef L2S_ENABLED
@@ -4311,31 +4646,33 @@ SYSDEF(renameat2) {
     unsigned fl = (unsigned)a4;
     if ((fl & ~7u) || ((fl & 5u) && (fl & 2u))) return (u64)(s64)-EINVAL;
     PathPin p1, p2;
+    char canon1[PATH_MAX], canon2[PATH_MAX];
     int d1 = dirfd_of_two((int)(s32)a0), d2 = dirfd_of_two((int)(s32)a2);
-    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, d1, a1, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, NULL);
+    r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
     if ((r = rename_last_err(c, a1, a3, fl)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)r;
     }
     const char *h1 = p1.host, *h2 = p2.host;
-    if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
+    if (rename_mount_point(c->m, &p1, canon1, &p2, canon2, fl, &r) ||
+        (r = rename_ro_err(c->m, h1, h2)) < 0) {
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EROFS;
+        return (u64)(s64)r;
     }
+    char hn1[PATH_MAX], hn2[PATH_MAX];
+    const char *n1 = pin_host_name(c, a1, &p1, hn1), *n2 = pin_host_name(c, a3, &p2, hn2);
 #ifdef L2S_ENABLED
     struct l2s_rn rn;
     u64 lret;
-    if (l2s_rename_pre(c->m, &p1, &p2, (unsigned)a4, &rn, &lret)) {
+    if (l2s_rename_pre(c->m, &p1, &p2, n1 == hn1 || n2 == hn2, (unsigned)a4, &rn, &lret)) {
         path_unpin(&p1); path_unpin(&p2);
         return lret;
     }
 #endif
-    char dname[PATH_MAX];
-    long rr = syscall(SYS_renameat2, p1.dfd, p1.name, p2.dfd,
-                      pin_host_name(c, a3, &p2, dname), (unsigned)a4);
+    long rr = syscall(SYS_renameat2, p1.dfd, n1, p2.dfd, n2, (unsigned)a4);
     u64 ret = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
 #ifdef L2S_ENABLED
@@ -4349,6 +4686,7 @@ SYSDEF(symlinkat) {
     PathPin pin;
     long n = copy_str_from_guest(c, target, a0, sizeof target);
     if (n < 0) return (u64)(s64)n;
+    if (n == 0) return (u64)(s64)-ENOENT;   /* getname's, before the new name is read */
 #ifdef L2S_ENABLED
     /* --link2symlink: the emulation recognizes its links by their target, so
      * a guest link whose target's last component is in the ".l2s." grammar
@@ -4365,11 +4703,21 @@ SYSDEF(symlinkat) {
     int r = resolve_pin(c, (int)(s32)a1, a2, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
     /* The link *content* is stored as the guest wrote it. */
-    u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
-            : symlinkat(target, pin.dfd, pin_host_name(c, a2, &pin, hname)) < 0
-                  ? host_err() : 0;
+    const char *hn = pin_host_name(c, a2, &pin, hname);
+    u64 ret = ro_create_refusal(c->m, &pin, hn == hname, 0);
+    if (!ret && symlinkat(target, pin.dfd, hn) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
+}
+
+/* do_linkat looks the old name up whole before it goes to the new one's
+ * directory, and the pin has only held the old one's: an old name that is not
+ * there is ENOENT whatever the new one's refusal. 0 for one that is there. */
+static u64 link_old_err(const PathPin *p1, unsigned gf) {
+    struct stat st;
+    return fstatat(p1->dfd, p1->name, &st,
+                   !p1->pinned && (gf & G_AT_SYMLINK_FOLLOW) ? 0 : AT_SYMLINK_NOFOLLOW) < 0
+               ? host_err() : 0;
 }
 
 SYSDEF(linkat) {
@@ -4387,13 +4735,28 @@ SYSDEF(linkat) {
     int r = resolve_pin(c, d1, a1, rf, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
     r = resolve_pin(c, d2, a3, PATH_NOFOLLOW_LAST | PATH_CREATE_NAME, &p2, canon2);
-    if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
-    const char *h2 = p2.host;
-    if (host_ro(c->m, h2)) {                          /* new name on a :ro bind */
-        u64 e = ro_create_err(&p2);
+    if (r < 0) {
+        u64 e = link_old_err(&p1, gf);
+        path_unpin(&p1);
+        return e ? e : (u64)(s64)r;
+    }
+    /* Pinned, the old name has already been followed as far as the guest asked,
+     * so AT_SYMLINK_FOLLOW must not be passed on -- a symlink standing there now
+     * is the race. Unpinned it still carries the guest's flag, which is what
+     * lets "/proc/self/fd/N" (an O_TMPFILE the guest is naming) materialize. */
+    int hflags = (!p1.pinned && (gf & G_AT_SYMLINK_FOLLOW)) ? AT_SYMLINK_FOLLOW : 0;
+    char hname[PATH_MAX];
+    const char *n2 = pin_host_name(c, a3, &p2, hname);
+    if (n2 == hname) {
+        /* A slash after the new name: no link is made there, EEXIST or ENOENT
+         * once the old one is found and before the mount is asked about. The
+         * host says so; the emulated links below would have made it. */
+        u64 e = linkat(p1.dfd, p1.name, p2.dfd, n2, hflags) < 0 ? host_err() : 0;
         path_unpin(&p1); path_unpin(&p2);
         return e;
     }
+    const char *h2 = p2.host;
+    int ro2 = host_ro(c->m, h2);                      /* new name on a :ro bind */
     /* A hard link is a second name for the INODE, and do_linkat refuses one
      * that would cross mounts (old_path.mnt != new_path.mnt is EXDEV, after
      * the new name's EROFS). That rule is what keeps a read-only mount
@@ -4406,17 +4769,17 @@ SYSDEF(linkat) {
      * and a --bind whose source lies inside the rootfs gives its files a
      * second guest route the canonical path does not show. Both are answered
      * by the same test an open for writing gets: a host location under a
-     * read-only bind is EXDEV to link from, whichever way it was named. */
+     * read-only bind is EXDEV to link from, whichever way it was named. Both
+     * refusals are the mounts', and come after the names': an old one that is
+     * not there, a new one that is. */
     int mnt1 = proc_zone_path(p1.host) ? -2 : bind_slot_of_canon(canon1);
-    if ((mnt1 != -2 && mnt1 != bind_slot_of_canon(canon2)) || host_ro(c->m, p1.host)) {
+    if (ro2 || (mnt1 != -2 && mnt1 != bind_slot_of_canon(canon2)) || host_ro(c->m, p1.host)) {
+        u64 e = link_old_err(&p1, gf);
+        if (!e) e = ro_create_err(&p2, 0, 0);
+        if (e == (u64)(s64)-EROFS && !ro2) e = (u64)(s64)-EXDEV;
         path_unpin(&p1); path_unpin(&p2);
-        return (u64)(s64)-EXDEV;
+        return e;
     }
-    /* Pinned, the old name has already been followed as far as the guest asked,
-     * so AT_SYMLINK_FOLLOW must not be passed on -- a symlink standing there now
-     * is the race. Unpinned it still carries the guest's flag, which is what
-     * lets "/proc/self/fd/N" (an O_TMPFILE the guest is naming) materialize. */
-    int hflags = (!p1.pinned && (gf & G_AT_SYMLINK_FOLLOW)) ? AT_SYMLINK_FOLLOW : 0;
 #ifdef L2S_ENABLED
     /* A name of a group (ours or proot's) is a symlink to the host, and the
      * data file a following walk reached is the group's file: a host link(2)
@@ -4448,8 +4811,7 @@ SYSDEF(linkat) {
         return lret;
     }
 #endif
-    char hname[PATH_MAX];
-    int lr = linkat(p1.dfd, p1.name, p2.dfd, pin_host_name(c, a3, &p2, hname), hflags);
+    int lr = linkat(p1.dfd, p1.name, p2.dfd, n2, hflags);
     if (lr == 0) { path_unpin(&p1); path_unpin(&p2); return 0; }
 #ifdef L2S_ENABLED
     /* Android refuses hardlinks with EXDEV/EPERM/EACCES depending on the path
@@ -4481,6 +4843,9 @@ SYSDEF(ftruncate) {
     { s64 pm;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_truncate(c, (int)a0, (s64)a1, &pm)) return (u64)pm; }
+    /* do_sys_ftruncate: a description not open for writing is EINVAL, after
+     * the length's own -- a description of ours answers for its mode. */
+    if (ofd_any() && ofd_acc((int)a0) == O_RDONLY) return (u64)(s64)-EINVAL;
     if (fd_ro(c->m, (int)a0)) return (u64)(s64)-EROFS;
     if (mfd_ftruncate_denied(c, (int)a0, a1)) return (u64)(s64)-EPERM;
     if (ftruncate((int)a0, (off_t)(s64)a1) < 0) return host_err();
@@ -4489,10 +4854,21 @@ SYSDEF(ftruncate) {
 }
 
 SYSDEF(truncate) {
+    if ((s64)a1 < 0) return (u64)(s64)-EINVAL;   /* before the name is read */
     PathPin pin;
     int r = resolve_pin(c, G_AT_FDCWD, a0, 0, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (pin_ro(c->m, &pin)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    u64 ro = ro_refusal(c->m, &pin);
+    if (ro) {
+        /* What is no file is refused for that, ahead of the mount. */
+        struct stat st;
+        if (ro == (u64)(s64)-EROFS &&
+            fstatat(pin.dfd, pin.name, &st, pin.pinned ? AT_SYMLINK_NOFOLLOW : 0) == 0 &&
+            !S_ISREG(st.st_mode))
+            ro = (u64)(s64)(S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL);
+        path_unpin(&pin);
+        return ro;
+    }
     /* truncate(2) follows the final component and has no way to be told not
      * to, so the component itself is pinned and named by its descriptor: that
      * magic link resolves to the inode the walk found, whatever the tree looks
@@ -4539,7 +4915,8 @@ SYSDEF(fchmodat) {
     PathPin pin;
     int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (pin_ro(c->m, &pin)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+    u64 ro = ro_refusal(c->m, &pin);
+    if (ro) { path_unpin(&pin); return ro; }
     /* The path spelling of one of our own fds: same object, same answer as
      * fchmod above, and on the host this exists for the path form is refused
      * as flatly as the fd one. */
@@ -4592,10 +4969,10 @@ SYSDEF(fchownat) {
      * group shares (l2s_deref_pin). */
     if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
-    u64 ret = pin_ro(c->m, &pin)
-                  ? (u64)(s64)-EROFS
-                  : chattr_result(c->m, fchownat(pin.dfd, pin.name, (uid_t)a2,
-                                                 (gid_t)a3, hf));
+    u64 ret = ro_refusal(c->m, &pin);
+    if (!ret)
+        ret = chattr_result(c->m, fchownat(pin.dfd, pin.name, (uid_t)a2,
+                                           (gid_t)a3, hf));
     path_unpin(&pin);
     return ret;
 }
@@ -4619,24 +4996,28 @@ static int utime_nsec_valid(s64 n) {
  * no flags at all; AT_FDCWD there is a name lookup of NULL, EFAULT), by
  * descriptor again for an empty path under AT_EMPTY_PATH (the working
  * directory when that descriptor is AT_FDCWD), by name otherwise. A bad
- * nanosecond field is EINVAL only after the lookup (vfs_utimes), so it is
- * judged on the guest's 64-bit value -- a 32-bit host's long could make a
- * valid one of it -- and then handed to the host as a value no kernel
- * accepts, which keeps the host's own ordering: ENOENT or EBADF first.
+ * nanosecond field is EINVAL only after the lookup (vfs_utimes): it is judged
+ * here, on the guest's 64-bit value -- a 32-bit host's long could make a valid
+ * one of it -- and the file then looked for without the host's utimensat,
+ * which on an older kernel (4.19, measured) judges the times first. That
+ * made a name that leads nowhere ENOENT where the walk found it out and EINVAL
+ * where the host did.
  *
  * It used to stamp a file named beside a stray flag bit, answer EBADF where
  * the kernel answers EFAULT or EINVAL, and refuse the AT_EMPTY_PATH form with
  * ENOENT, so a guest's futimens(2) of an O_PATH descriptor never landed. */
 SYSDEF(utimensat) {
     struct timespec ts[2], *tsp = NULL;
+    int bad = 0;                     /* a field no kernel takes */
+    u64 ro_err = (u64)(s64)-EROFS;   /* a :ro bind's, after a bad field's */
     if (a2) {
         GTimespec g[2];
         if (copy_from_guest(c, g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
         if (g[0].tv_nsec == G_UTIME_OMIT && g[1].tv_nsec == G_UTIME_OMIT) return 0;
         ts[0].tv_sec = (time_t)g[0].tv_sec; ts[0].tv_nsec = (long)g[0].tv_nsec;
         ts[1].tv_sec = (time_t)g[1].tv_sec; ts[1].tv_nsec = (long)g[1].tv_nsec;
-        if (!utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec))
-            ts[0].tv_nsec = ts[1].tv_nsec = -1;
+        bad = !utime_nsec_valid(g[0].tv_nsec) || !utime_nsec_valid(g[1].tv_nsec);
+        if (bad) ro_err = (u64)(s64)-EINVAL;
         tsp = ts;
     }
     unsigned gf = (unsigned)a3;
@@ -4645,7 +5026,11 @@ SYSDEF(utimensat) {
     if (a1 == 0) {   /* NULL path: the descriptor itself */
         if (dfd == G_AT_FDCWD) return (u64)(s64)-EFAULT;
         if (gf) return (u64)(s64)-EINVAL;
-        if (fd_ro(c->m, dfd)) return (u64)(s64)-EROFS;
+        if (fd_ro(c->m, dfd)) return ro_err;
+        if (bad) {
+            int fl = fcntl(dfd, F_GETFL);
+            return (u64)(s64)(fl < 0 || (fl & O_PATH) ? -EBADF : -EINVAL);
+        }
         return futimens(dfd, tsp) < 0 ? host_err() : 0;
     }
     char gpath[PATH_MAX];
@@ -4654,7 +5039,8 @@ SYSDEF(utimensat) {
     if (n == 0 && (gf & G_AT_EMPTY_PATH) && dfd != G_AT_FDCWD) {
         /* Named by descriptor, so the bind is asked about the fd (fchownat's
          * AT_EMPTY_PATH form does the same; there is no path for host_ro). */
-        if (fd_ro(c->m, dfd)) return (u64)(s64)-EROFS;
+        if (fd_ro(c->m, dfd)) return ro_err;
+        if (bad) return (u64)(s64)(fcntl(dfd, F_GETFD) < 0 ? -EBADF : -EINVAL);
         return utimensat(dfd, "", tsp, AT_EMPTY_PATH) < 0 ? host_err() : 0;
     }
     PathPin pin;
@@ -4675,8 +5061,12 @@ SYSDEF(utimensat) {
      * returned 0 and moved a timestamp nothing could ever read back. */
     if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
-    u64 ret = pin_ro(c->m, &pin) ? (u64)(s64)-EROFS
-            : utimensat(pin.dfd, pin.name, tsp, hf) < 0 ? host_err() : 0;
+    u64 ret = ro_refusal(c->m, &pin);
+    struct stat st;
+    if (ret == (u64)(s64)-EROFS) ret = ro_err;
+    else if (!ret && bad)
+        ret = fstatat(pin.dfd, pin.name, &st, hf) < 0 ? host_err() : (u64)(s64)-EINVAL;
+    else if (!ret && utimensat(pin.dfd, pin.name, tsp, hf) < 0) ret = host_err();
     path_unpin(&pin);
     return ret;
 }
@@ -4713,6 +5103,8 @@ SYSDEF(syncfs) {
 }
 
 SYSDEF(readahead) {
+    /* ksys_readahead's first answer: not open for reading. */
+    if (ofd_any() && ofd_acc((int)a0) == O_WRONLY) return (u64)(s64)-EBADF;
     ssize_t n;
 #if !defined(__BIONIC__)
     n = readahead((int)a0, (off_t)a1, (size_t)a2);
@@ -4728,7 +5120,22 @@ SYSDEF(readahead) {
 #else
     n = syscall(SYS_readahead, (int)a0, SC_ARG64(a1), (long)(size_t)a2);
 #endif
-    return n < 0 ? host_err() : (u64)n;
+    if (n >= 0) return (u64)n;
+    /* A kernel from 5.x on refuses only a descriptor not open for reading
+     * (EBADF) and a file that is neither regular nor a block device (EINVAL),
+     * and hands the rest to fadvise(WILLNEED), which a file that cannot read
+     * ahead -- shmem, a memfd, procfs -- takes as a no-op. An older one
+     * (3.18) refuses those with EINVAL: no readpage to read ahead with. So on
+     * such a host a regular file's EINVAL is asked again as the advice. */
+    int e = errno;
+    struct stat st;
+    if (e == EINVAL && fstat((int)a0, &st) == 0 &&
+        (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode))) {
+        int fr = posix_fadvise((int)a0, (off_t)(s64)a1, (off_t)a2, POSIX_FADV_WILLNEED);
+        return fr ? (u64)(s64)-fr : 0;
+    }
+    errno = e;
+    return host_err();
 }
 
 SYSDEF(sync_file_range) {
@@ -4770,10 +5177,88 @@ static int procfs_out_denied(CPU *c, int fd, int nofs_err, u64 *ret) {
     return 1;
 }
 
+/* The splice family into a memfd whose seals refuse the write: 0, or the
+ * answer. The seal's EPERM comes from the write, so the call's own
+ * refusals come first -- the source not open for reading (EBADF), a
+ * destination opened O_APPEND (`app`: do_splice_direct's EINVAL,
+ * generic_file_rw_checks' EBADF); a destination not open for writing
+ * mfd_write_denied leaves to the host's EBADF. Asked after the offsets are
+ * read in, as the kernel reads them (EFAULT). */
+static int sealed_out(CPU *c, int in, int out, int app) {
+    if (!mfd_write_denied(c, out)) return 0;
+    int fi = fd_getfl(in);
+    if (fi < 0 || (fi & O_PATH) || (fi & O_ACCMODE) == O_WRONLY) return EBADF;
+    int fo = fd_getfl(out);
+    if (fo >= 0 && (fo & O_APPEND)) return app;
+    return EPERM;
+}
+
+/* sendfile into a description of ours, by hand: the host's own writes at
+ * the destination's position, which is the original's (sys_ofd.c). From
+ * `in` at *ioff, or at its own position when that is NULL (a descriptor
+ * that is not ours); into `out` at *ooff. The bytes or -1 with errno, as
+ * the kernel's: what it moved before an error is the answer. */
+static ssize_t ofd_copy(int in, off_t *ioff, int out, s64 *ooff, size_t len) {
+    enum { CHUNK = 65536 };
+    char *buf = malloc(CHUNK);
+    if (!buf) { errno = ENOMEM; return -1; }
+    size_t done = 0;
+    int err = 0;
+    while (done < len) {
+        size_t k = len - done < CHUNK ? len - done : CHUNK;
+        ssize_t r = ioff ? pread(in, buf, k, *ioff) : read(in, buf, k);
+        if (r <= 0) { if (r < 0) err = errno; break; }
+        ssize_t w = pwrite(out, buf, (size_t)r, (off_t)*ooff);
+        if (w <= 0) { err = w < 0 ? errno : EIO; break; }
+        if (ioff) *ioff += w;
+        *ooff += w;
+        done += (size_t)w;
+        if (w < r) break;
+    }
+    free(buf);
+    if (!done && err) { errno = err; return -1; }
+    return (ssize_t)done;
+}
+
+/* sendfile with a description of ours at either end: its mode -- the
+ * source readable (EBADF), the destination writable (EBADF) and not
+ * O_APPEND (do_splice_direct's EINVAL) -- and its position where the call
+ * names none, the host being handed explicit offsets throughout. */
+static u64 ofd_sendfile(CPU *c, int out, int in, off_t *offp, u64 offva, u64 count,
+                        int ia, int oa) {
+    if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+    if (oa >= 0 && ofd_append_flag(out) == 1) return (u64)(s64)-EINVAL;
+    size_t len = rw_count(count);
+    s64 ip = 0;
+    void *ih = NULL;
+    int itake = ia >= 0 && !offp && !(oa >= 0 && ofd_same(in, out)) &&
+                ofd_pos_take(in, &ip, &ih);
+    off_t ioff = offp ? *offp : (off_t)ip;
+    ssize_t n;
+    if (oa < 0) {
+        off_t o = ioff;
+        n = sendfile(out, in, &o, len);
+        if (n > 0) ioff = o;
+    } else {
+        s64 op = 0;
+        void *oh = NULL;
+        ofd_pos_take(out, &op, &oh);
+        n = ofd_copy(in, (offp || itake) ? &ioff : NULL, out, &op, len);
+        ofd_pos_give(oh, op, n > 0);
+    }
+    int e = errno;
+    if (itake) ofd_pos_give(ih, (s64)ioff, n > 0);
+    if (n < 0) { errno = e; return host_err(); }
+    if (offp) {
+        s64 g = ioff;
+        if (copy_to_guest(c, offva, &g, 8) < 0) return (u64)(s64)-EFAULT;
+    }
+    return (u64)n;
+}
+
 SYSDEF(sendfile) {
     u64 pd;
     if (procfs_out_denied(c, (int)a0, EINVAL, &pd)) return pd;   /* out_fd */
-    if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;   /* out_fd */
     off_t off, *offp = NULL;
     if (a2) {
         s64 g;
@@ -4781,12 +5266,18 @@ SYSDEF(sendfile) {
         off = (off_t)g;
         offp = &off;
     }
+    { int se = sealed_out(c, (int)a1, (int)a0, EINVAL);   /* out_fd */
+      if (se) return (u64)(s64)-se; }
     /* /proc/<pid>/mem as in_fd: no splice_read to call, and its memfd is no
      * content of it (sys_procfs.c). */
     { s64 pm, o = offp ? (s64)off : 0;
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_sendfile(c, (int)a1, (int)a0, offp ? &o : NULL, a3, &pm))
           return (u64)pm; }
+    if (ofd_any()) {   /* a description of ours at either end (sys_ofd.c) */
+        int ia = ofd_acc((int)a1), oa = ofd_acc((int)a0);
+        if (ia >= 0 || oa >= 0) return ofd_sendfile(c, (int)a0, (int)a1, offp, a2, a3, ia, oa);
+    }
     /* The count is a guest 64-bit size_t, and the host's is 32 bits wide on an
      * ILP32 build: clamp before the cast (rw_count), exactly as do_sendfile
      * clamps it to MAX_RW_COUNT. Cast first and a count at or above 4 GB wraps
@@ -4815,6 +5306,19 @@ SYSDEF(fallocate) {
     { s64 pm;   /* /proc/<pid>/mem: none of its own, and its memfd untouched */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_fallocate(c, (int)a0, (int)a1, (s64)a2, (s64)a3, &pm)) return (u64)pm; }
+    /* A description of ours not open for writing: EBADF, once the mode has
+     * passed vfs_fallocate's own checks (the advertised 6.1's) -- the host
+     * would answer for the original. */
+    if (ofd_any() && ofd_acc((int)a0) == O_RDONLY) {
+        int md = (int)a1;
+        if (md & ~0x7f) return (u64)(s64)-EOPNOTSUPP;
+        if ((md & 0x12) == 0x12) return (u64)(s64)-EOPNOTSUPP;   /* PUNCH_HOLE|ZERO_RANGE */
+        if ((md & 0x2) && !(md & 0x1)) return (u64)(s64)-EOPNOTSUPP;   /* no KEEP_SIZE */
+        if ((md & 0x8) && (md & ~0x8)) return (u64)(s64)-EINVAL;     /* COLLAPSE_RANGE */
+        if ((md & 0x20) && (md & ~0x20)) return (u64)(s64)-EINVAL;   /* INSERT_RANGE */
+        if ((md & 0x40) && (md & ~0x41)) return (u64)(s64)-EINVAL;   /* UNSHARE_RANGE */
+        return (u64)(s64)-EBADF;
+    }
     if (mfd_fallocate_denied(c, (int)a0, (int)a1, a2, a3)) return (u64)(s64)-EPERM;
     if (fallocate((int)a0, (int)a1, (off_t)(s64)a2, (off_t)(s64)a3) < 0)
         return host_err();
@@ -5072,6 +5576,7 @@ static int pwait_mask_enter(CPU *c, u64 gmask) {
     g_tls.saved_sigmask = g_tls.sigmask;
     g_tls.have_saved_sigmask = 1;
     guest_sigmask_set(gmask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1))));
+    if (!(gmask & (1ULL << (SIGCHLD - 1)))) g_tls.sc_chld_open = 1;
     sig_sync_host_mask(c->m);
     /* The kernel tests for a pending signal before it sleeps. Without this, one
      * that arrived while the caller had it blocked -- already sitting in the
@@ -5108,7 +5613,13 @@ static void pwait_host_mask(sigset_t *ss, u64 gmask) {
 }
 
 static void pwait_mask_leave(CPU *c) {
-    if (sig_pending_deliverable(c->m)) return;   /* a handler is about to run */
+    /* A handler is about to run -- or one the wait let through, caught though
+     * nothing handles it (a SIGCHLD at its default, a clone child about), is
+     * to be dropped: under this mask too, as the kernel drops it as it is
+     * sent. The caller's given back first, it was found blocked: it stayed
+     * pending, and the wait answered EINTR for it. The delivery point gives
+     * the mask back after it (sig_saved_mask_back). */
+    if (sig_pending_unblocked()) return;
     int e = errno;                               /* callers still owe host_err() */
     guest_sigmask_set(g_tls.saved_sigmask);
     g_tls.have_saved_sigmask = 0;
@@ -5236,7 +5747,20 @@ SYSDEF(ppoll) {
             return pwait_tmo_finish(c, &tmo, (u64)(s64)-EINTR);
         }
     }
-    int r = ppoll(pf, nfds, tsp, ssp);
+    int nowait = tsp && !tsp->tv_sec && !tsp->tv_nsec, may = 0;
+    for (unsigned i = 0; i < nfds && !may; i++)
+        may = (pf[i].events & (POLLIN | POLLRDNORM)) && sigfd_polled(c->m, pf[i].fd);
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, may, nowait);
+    int r = ppoll(pf, nfds, tsp, ssp), ready = r > 0;
+    if (ready && may) {
+        may = 0;
+        for (unsigned i = 0; i < nfds && !may; i++)
+            may = (pf[i].revents & (POLLIN | POLLRDNORM)) && sigfd_polled(c->m, pf[i].fd);
+        sw.may = sw.may && may;
+    }
+    while (!sigfd_wait_stands(&sw, r)) r = poll(pf, nfds, 0);
+    if (r == 0 && ready && !nowait) r = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     u64 ret;
     if (r < 0) ret = host_err();
@@ -5309,7 +5833,7 @@ SYSDEF(pselect6) {
     }
     size_t setb = ((size_t)nfds + 63) / 64 * 8;
     unsigned long sets[3][FD_SETSIZE / (8 * sizeof(unsigned long))];
-    unsigned long *r = sets[0], *w = sets[1], *e = sets[2], *heap = NULL;
+    unsigned long *r = sets[0], *w = sets[1], *e = sets[2], *heap = NULL, *asked = NULL;
     if (setb > sizeof sets[0]) {
         heap = calloc(3, setb);
         if (!heap) return pwait_tmo_finish(c, &tmo, (u64)(s64)-ENOMEM);
@@ -5332,7 +5856,26 @@ SYSDEF(pselect6) {
         ssp = &ss;
         if (pwait_mask_enter(c, gmask)) { ret = (u64)(s64)-EINTR; goto out; }
     }
-    int rr = pselect(nfds, rp, wp, ep, tsp, ssp);
+    int nowait = tsp && !tsp->tv_sec && !tsp->tv_nsec, may = 0;
+    if (rp && c->m->sfd_fds_count + c->m->sfd_epolled)
+        for (int i = 0; i < nfds && !may; i++)
+            may = (((u8 *)r)[i / 8] >> (i % 8) & 1) && sigfd_polled(c->m, i);
+    if (may && (asked = malloc(3 * setb))) {   /* the sets, for a second look */
+        memcpy(asked, r, setb);
+        memcpy((u8 *)asked + setb, w, setb);
+        memcpy((u8 *)asked + 2 * setb, e, setb);
+    }
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, asked != NULL, nowait);
+    int rr = pselect(nfds, rp, wp, ep, tsp, ssp), ready = rr > 0;
+    while (!sigfd_wait_stands(&sw, rr)) {
+        struct timespec zero = { 0, 0 };
+        memcpy(r, asked, setb);
+        memcpy(w, (u8 *)asked + setb, setb);
+        memcpy(e, (u8 *)asked + 2 * setb, setb);
+        rr = pselect(nfds, rp, wp, ep, &zero, NULL);
+    }
+    if (rr == 0 && ready && !nowait) rr = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     if (rr < 0) { ret = host_err(); goto out; }
     /* A set that cannot be written back is EFAULT, whatever the call found:
@@ -5347,6 +5890,7 @@ SYSDEF(pselect6) {
     else
         ret = (u64)rr;
 out:
+    free(asked);
     free(heap);
     return pwait_tmo_finish(c, &tmo, ret);
 }
@@ -5369,9 +5913,26 @@ SYSDEF(splice) {
     { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_splice(c, (int)a0, (int)a2, a1, a3, a4, &pm)) return (u64)pm; }
-    if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
+    { int se = sealed_out(c, (int)a0, (int)a2, EINVAL);   /* fd_out */
+      if (se) return (u64)(s64)-se; }
+    /* A description of ours at either end (sys_ofd.c): do_splice's mode
+     * checks, an O_APPEND destination's EINVAL, and its own position where
+     * the call names no offset -- handed to the host as one. */
+    void *ih = NULL, *oh = NULL;
+    if (ofd_any()) {
+        int ia = ofd_acc((int)a0), oa = ofd_acc((int)a2);
+        if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+        if (oa >= 0 && ofd_append_flag((int)a2) == 1) return (u64)(s64)-EINVAL;
+        s64 p;
+        if (ia >= 0 && !inp && ofd_pos_take((int)a0, &p, &ih)) { in_off = (loff_t)p; inp = &in_off; }
+        if (oa >= 0 && !outp && !(ih && ofd_same((int)a0, (int)a2)) &&
+            ofd_pos_take((int)a2, &p, &oh)) {
+            out_off = (loff_t)p;
+            outp = &out_off;
+        }
+    }
     /* len is a guest 64-bit size_t: clamp it before it becomes a host one, or
      * an ILP32 build turns a >= 4 GB request into an unrelated small one (see
      * sendfile). splice(2) is always free to move less than asked -- a pipe
@@ -5383,10 +5944,40 @@ SYSDEF(splice) {
 #else
     n = splice((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #endif
+    {
+        int e = errno;
+        ofd_pos_give(ih, (s64)in_off, n > 0);
+        ofd_pos_give(oh, (s64)out_off, n > 0);
+        errno = e;
+    }
     if (n < 0) return host_err();
-    if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
-    if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (inp && !ih)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (outp && !oh) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
+}
+
+/* Would copy_file_range copy a file over itself? generic_copy_file_checks
+ * (5.3) refuses that EINVAL, once the copy is cut at the source's end and
+ * after the modes are found right: a 4.19 host (a Pixel 5's) has no such
+ * check and copies, and the guest is told it runs 6.x. The positions are the
+ * offsets the call names, or the descriptions' own (`inp`/`outp` NULL: the
+ * host's). Anything the kernel refuses before it is left to the host. */
+static int cfr_overlaps(int in, const loff_t *inp, int out, const loff_t *outp,
+                        size_t len, u32 flags) {
+    struct stat si, so;
+    if (flags || !len || fstat(in, &si) < 0 || fstat(out, &so) < 0 ||
+        si.st_dev != so.st_dev || si.st_ino != so.st_ino || !S_ISREG(si.st_mode))
+        return 0;
+    int fi = fd_getfl(in), fo = fd_getfl(out);
+    if (fi < 0 || fo < 0 || (fi & O_PATH) || (fo & O_PATH) ||
+        (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fo & O_APPEND))
+        return 0;
+    s64 pi = inp ? (s64)*inp : (s64)lseek(in, 0, SEEK_CUR);
+    s64 po = outp ? (s64)*outp : (s64)lseek(out, 0, SEEK_CUR);
+    if (pi < 0 || po < 0 || pi >= (s64)si.st_size) return 0;
+    u64 count = len;
+    if (count > (u64)si.st_size - (u64)pi) count = (u64)si.st_size - (u64)pi;
+    return (u64)po + count > (u64)pi && (u64)po < (u64)pi + count;
 }
 
 SYSDEF(copy_file_range) {
@@ -5396,25 +5987,63 @@ SYSDEF(copy_file_range) {
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
     u64 pd;
     if (procfs_out_denied(c, (int)a2, EXDEV, &pd)) return pd;    /* fd_out */
-    if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
+    { int se = sealed_out(c, (int)a0, (int)a2, EBADF);   /* fd_out: flags first */
+      if (se) return (u64)(s64)-((u32)a5 ? EINVAL : se); }
     { s64 pm;   /* /proc/<pid>/mem as fd_in: as in sendfile */
       if (__atomic_load_n(&c->m->pf_mem_seen, __ATOMIC_RELAXED) &&
           procfs_mem_copy_range(c, (int)a0, (int)a2, (u32)a5, &pm)) return (u64)pm; }
+    /* A description of ours at either end (sys_ofd.c): vfs_copy_file_range's
+     * flags first, then generic_file_rw_checks -- source readable,
+     * destination writable and not O_APPEND, else EBADF -- and its own
+     * position where the call names no offset. One description at both ends
+     * is one position, handed as both offsets: a copy over itself, which
+     * cfr_overlaps refuses. */
+    void *ih = NULL, *oh = NULL;
+    int same = 0;
+    if (ofd_any()) {
+        int ia = ofd_acc((int)a0), oa = ofd_acc((int)a2);
+        if ((ia >= 0 || oa >= 0) && (u32)a5) return (u64)(s64)-EINVAL;
+        if (ia == O_WRONLY || oa == O_RDONLY) return (u64)(s64)-EBADF;
+        if (oa >= 0 && ofd_append_flag((int)a2) == 1) return (u64)(s64)-EBADF;
+        s64 p;
+        if (ia >= 0 && !inp && ofd_pos_take((int)a0, &p, &ih)) { in_off = (loff_t)p; inp = &in_off; }
+        if (oa >= 0 && !outp) {
+            if (ih && ofd_same((int)a0, (int)a2)) {
+                out_off = in_off;
+                outp = &out_off;
+                same = 1;
+            } else if (ofd_pos_take((int)a2, &p, &oh)) {
+                out_off = (loff_t)p;
+                outp = &out_off;
+            }
+        }
+    }
     /* Clamped before the cast like splice's, and here the kernel does exactly
      * the same thing itself: generic_copy_file_checks caps the count at
      * MAX_RW_COUNT and reports the short copy. */
     size_t len = rw_count(a4);
+    if (cfr_overlaps((int)a0, inp, (int)a2, outp, len, (u32)a5)) {
+        ofd_pos_give(ih, 0, 0);
+        ofd_pos_give(oh, 0, 0);
+        return (u64)(s64)-EINVAL;
+    }
     ssize_t n;
 #ifdef __BIONIC__
     n = syscall(SYS_copy_file_range, (int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #else
     n = copy_file_range((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
 #endif
+    {
+        int e = errno;
+        ofd_pos_give(ih, (s64)(same ? out_off : in_off), n > 0);
+        ofd_pos_give(oh, (s64)out_off, n > 0);
+        errno = e;
+    }
     if (n < 0) return host_err();
-    if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
-    if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (inp && !ih)           { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
+    if (outp && !oh && !same) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
 }
 
@@ -5489,6 +6118,8 @@ SYSDEF(epoll_ctl) {
         ev.data.u64 = g.data;
         evp = &ev;
     }
+    if ((int)a1 == EPOLL_CTL_ADD && !c->m->sfd_epolled && sigfd_polled(c->m, (int)a2))
+        __atomic_store_n(&c->m->sfd_epolled, 1, __ATOMIC_RELAXED);
     return epoll_ctl((int)a0, (int)a1, (int)a2, evp) < 0 ? host_err() : 0;
 }
 
@@ -5521,7 +6152,17 @@ SYSDEF(epoll_pwait) {
     if (!evs) { if (ssp) pwait_mask_leave(c); return (u64)(s64)-ENOMEM; }
     int tmo = (int)a3;
     syscall_wait_begin_ms(&tmo);
-    int r = epoll_pwait((int)a0, evs, maxevents, tmo, ssp);
+    SigfdWait sw;   /* what a signalfd said is made sure of (sys_sig.c) */
+    sigfd_wait_begin(&sw, c->m->sfd_epolled != 0, tmo == 0);
+    int r = epoll_pwait((int)a0, evs, maxevents, tmo, ssp), ready = r > 0;
+    while (!sigfd_wait_stands(&sw, r)) {
+        if (r > 0) {
+            r = sigfd_epoll_true((int)a0, evs, r);
+            break;
+        }
+        r = epoll_wait((int)a0, evs, maxevents, 0);
+    }
+    if (r == 0 && ready && tmo != 0) r = sigfd_wait_on();
     if (ssp) pwait_mask_leave(c);
     if (r < 0) { u64 e = host_err(); free(evs); return e; }
     for (int i = 0; i < r; i++) {

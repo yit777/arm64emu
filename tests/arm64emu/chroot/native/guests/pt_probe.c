@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -57,6 +58,7 @@
 #define O_TRACESYSGOOD 0x01
 #define O_TRACEFORK    0x02
 #define O_TRACEVFORK   0x04
+#define O_TRACECLONE   0x08
 #define O_TRACEEXEC    0x10
 #define O_TRACEEXIT    0x40
 #define EV_FORK 1
@@ -75,6 +77,7 @@ struct uregs {
 #define NR_GETPID      172
 #define NR_EXECVE      221
 #define NR_OPENAT      56
+#define NR_CLONE       220
 #define BP_STEP_BACK   0 /* BRK leaves PC on the breakpoint itself */
 typedef unsigned int bp_word;
 #define BP_INSN ((bp_word)0xd4200000u) /* brk #0 */
@@ -93,6 +96,7 @@ struct uregs {
 #define NR_GETPID      39
 #define NR_EXECVE      59
 #define NR_OPENAT      257
+#define NR_CLONE       56
 #define BP_STEP_BACK   1 /* INT3 leaves RIP one past the trap byte */
 typedef unsigned char bp_word;
 #define BP_INSN ((bp_word)0xcc) /* int3 */
@@ -2725,6 +2729,219 @@ static int sc_forkafter(void) {
     return after_run(after_fork, "a fork child made after the attach");
 }
 
+/* A tracee that dies in its stop. A stop holds nothing back from a SIGKILL,
+ * nor from the exit_group of another thread of the tracee's process: the
+ * requests of its tracer are ESRCH from there, and its wait has the death. One
+ * tracee is the tracer's own child, ended by a thread the tracer does not
+ * follow; the other is followed through a fork, no child of the tracer's, and
+ * killed. */
+static int g_sd_go[2];
+
+static void *sd_thread(void *a) {
+    char c;
+    if (read(g_sd_go[0], &c, 1) == 1)
+        syscall(SYS_exit_group, 7);
+    return a;
+}
+
+static void sd_asks(pid_t pid) {
+    struct uregs r;
+    char b[8];
+    struct iovec l = {b, sizeof b}, m = {b, sizeof b};
+    errno = 0;
+    printf("registers %s", getregs(pid, &r) == 0 ? "read" : strerror(errno));
+    errno = 0;
+    printf(", memory %s", process_vm_readv(pid, &l, 1, &m, 1, 0) > 0 ? "read" : strerror(errno));
+    errno = 0;
+    printf(", resumed: %s\n", ptrace(PTRACE_CONT, pid, 0, 0) == 0 ? "yes" : strerror(errno));
+}
+
+static int sc_stopdeath(void) {
+    int st;
+    siginfo_t si;
+    alarm(30);
+    if (pipe(g_sd_go) != 0)
+        return 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t t;
+        pthread_create(&t, 0, sd_thread, 0);
+        child_start();
+        for (;;)
+            syscall(SYS_getppid);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)O_TRACESYSGOOD);
+    ptrace(PTRACE_SYSCALL, pid, 0, 0);
+    wait_for(pid, &st);
+    show(st);
+    if (write(g_sd_go[1], "g", 1) != 1)
+        return 1;
+    waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+    sd_asks(pid);
+    wait_for(pid, &st);
+    show(st);
+
+    pid = fork();
+    if (pid == 0) {
+        child_start();
+        pid_t g = fork();
+        if (g == 0)
+            for (;;)
+                syscall(SYS_getppid);
+        waitpid(g, &st, 0);
+        _exit(WIFSIGNALED(st) ? WTERMSIG(st) : 99);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)(O_TRACESYSGOOD | O_TRACEFORK));
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    wait_for(pid, &st);
+    show(st);
+    unsigned long msg = 0;
+    ptrace(PTRACE_GETEVENTMSG, pid, 0, &msg);
+    pid_t g = (pid_t)msg;
+    wait_for(g, &st);
+    show(st);
+    ptrace(PTRACE_SYSCALL, g, 0, 0);
+    wait_for(g, &st);
+    show(st);
+    kill(g, SIGKILL);
+    usleep(200000);                     /* its memory goes after it does */
+    sd_asks(g);
+    wait_for(g, &st);
+    show(st);
+    /* Its parent, freed of the fork's stop, is told of it as well. */
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    while (wait_for(pid, &st) > 0 && WIFSTOPPED(st))
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    show(st);
+    return 0;
+}
+
+/* A signal that comes while a thread is at a call's entry stop. The kernel goes
+ * on into the call with the signal pending: one that need not wait is made and
+ * has its result, one that would wait is cut short at once -- EINTR to a
+ * handler without SA_RESTART. The tier cannot make a call with a signal pending
+ * and had each of them cut short: FUTEX_WAKE, which nothing interrupts, came
+ * back EINTR (the Go runtime dies of that: a program of its under `strace -f`
+ * did half the time), and so did the read of a file. Prints what the tracee
+ * got, with a handler of each kind. */
+enum { ES_WAKE, ES_PPID, ES_OPEN, ES_DENTS, ES_FILE, ES_FCNTL, ES_PIPE_W, ES_PIPE_R,
+       ES_EPOLL, ES_PPOLL, ES_WNOHANG, ES_EMPTY_R, ES_EMPTY_EP, ES_EMPTY_PP, ES_SLEEP, ES_N };
+static const struct { const char *name; long nr; } g_es_call[ES_N] = {
+    {"futex wake", SYS_futex},        {"getppid", SYS_getppid},
+    {"openat", SYS_openat},           {"getdents64", SYS_getdents64},
+    {"read file", SYS_read},          {"fcntl getfl", SYS_fcntl},
+    {"write pipe", SYS_write},        {"read pipe", SYS_read},
+    {"epoll ready", SYS_epoll_pwait}, {"ppoll ready", SYS_ppoll},
+    {"wait4 nohang", SYS_wait4},      {"read empty pipe", SYS_read},
+    {"epoll empty", SYS_epoll_pwait}, {"ppoll empty", SYS_ppoll},
+    {"nanosleep", SYS_nanosleep},
+};
+static volatile int *g_es; /* [0] the call to signal, from 1; [1] signals taken */
+static void es_handler(int s) { (void)s; g_es[1]++; }
+
+static long es_make(int c, const char *self, const int *full, const int *empty) {
+    static int word;
+    static char buf[1024];
+    struct timespec ts = {5, 0};
+    struct pollfd pf = {c == ES_PPOLL ? full[0] : empty[0], POLLIN, 0};
+    struct epoll_event ev = {.events = EPOLLIN}, got;
+    int dir = -1, file = -1, ep = -1;
+    if (c == ES_DENTS) dir = open("/", O_RDONLY | O_DIRECTORY);
+    if (c == ES_FILE) file = open(self, O_RDONLY);
+    if (c == ES_EPOLL || c == ES_EMPTY_EP) {
+        ep = epoll_create1(0);
+        epoll_ctl(ep, EPOLL_CTL_ADD, c == ES_EPOLL ? full[0] : empty[0], &ev);
+    }
+    long a[6] = {0};
+    switch (c) {
+    case ES_WAKE: a[0] = (long)&word; a[1] = 129; a[2] = 1; break; /* WAKE_PRIVATE */
+    case ES_OPEN: a[0] = AT_FDCWD; a[1] = (long)self; a[2] = O_RDONLY; break;
+    case ES_DENTS: a[0] = dir; a[1] = (long)buf; a[2] = sizeof buf; break;
+    case ES_FILE: a[0] = file; a[1] = (long)buf; a[2] = 4; break;
+    case ES_FCNTL: a[0] = full[0]; a[1] = F_GETFL; break;
+    case ES_PIPE_W: a[0] = full[1]; a[1] = (long)"z"; a[2] = 1; break;
+    case ES_PIPE_R: a[0] = full[0]; a[1] = (long)buf; a[2] = 1; break;
+    case ES_EMPTY_R: a[0] = empty[0]; a[1] = (long)buf; a[2] = 1; break;
+    case ES_EPOLL: case ES_EMPTY_EP:
+        a[0] = ep; a[1] = (long)&got; a[2] = 1; a[3] = 5000; break;
+    case ES_PPOLL: case ES_EMPTY_PP: a[0] = (long)&pf; a[1] = 1; a[2] = (long)&ts; break;
+    case ES_WNOHANG: a[0] = -1; a[2] = WNOHANG; break;
+    case ES_SLEEP: a[0] = (long)&ts; break;
+    }
+    g_es[0] = c + 1;
+    long r = syscall(g_es_call[c].nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    int e = errno;
+    g_es[0] = 0;
+    if (r > 0 && c == ES_OPEN) close((int)r);
+    if (dir >= 0) close(dir);
+    if (file >= 0) close(file);
+    if (ep >= 0) close(ep);
+    errno = e;
+    return r;
+}
+
+static int sc_entrysig(const char *self) {
+    int st;
+    g_es = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (g_es == MAP_FAILED)
+        return 1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int full[2], empty[2];
+        if (pipe(full) || pipe(empty) || write(full[1], "xy", 2) != 2)
+            _exit(2);
+        pid_t idle = fork(); /* for wait4 to find running */
+        if (idle == 0)
+            for (;;)
+                pause();
+        child_start();
+        for (int f = 0; f < 2; f++) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = es_handler;
+            sa.sa_flags = f ? SA_RESTART : 0;
+            sigaction(SIGUSR1, &sa, 0);
+            /* the empty pipe's read would be made again, and wait */
+            for (int c = 0; c < ES_N; c++) {
+                if (f && c == ES_EMPTY_R)
+                    continue;
+                g_es[1] = 0;
+                long r = es_make(c, self, full, empty);
+                printf("%s%s: %s, %d taken\n", g_es_call[c].name, f ? ", SA_RESTART" : "",
+                       r >= 0 ? "made" : errno == EINTR ? "EINTR" : strerror(errno), g_es[1]);
+            }
+        }
+        fflush(stdout);
+        kill(idle, SIGKILL);
+        waitpid(idle, 0, 0);
+        _exit(0);
+    }
+    expect_first_stop(pid);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)O_TRACESYSGOOD);
+    long deliver = 0;
+    for (;;) {
+        struct uregs r;
+        ptrace(PTRACE_SYSCALL, pid, 0, (void *)deliver);
+        deliver = 0;
+        if (wait_for(pid, &st) < 0 || !WIFSTOPPED(st))
+            break;
+        if (WSTOPSIG(st) != (SIGTRAP | 0x80)) {
+            deliver = WSTOPSIG(st);
+            continue;
+        }
+        int c = g_es[0];
+        if (c && getregs(pid, &r) == 0 && R_SYSNO(r) == g_es_call[c - 1].nr) {
+            g_es[0] = 0; /* its entry stop, the first since it was armed */
+            syscall(SYS_tgkill, pid, pid, SIGUSR1);
+        }
+    }
+    show(st);
+    return 0;
+}
+
 /* blockspin's attach, to a thread made after its process was attached to:
  * one that carries the tracee's filter it inherited and no record of it. It
  * blocks every signal, so each attach reaches it as a SIGSYS of ours, and
@@ -2802,6 +3019,597 @@ static int sc_spinafter(const char *self) {
     kill(pid, SIGKILL);
     wait_for(pid, &st);
     show(st);
+    return 0;
+}
+
+/* An attach to a process that is stopped already, as strace starts its own
+ * child (the child stops itself, the tracer waits for that, SEIZEs it and
+ * sends it SIGCONT) and as strace -p and gdb -p find a stopped job. The
+ * kernel's attach makes it a traced task still in its group stop
+ * (JOBCTL_TRAP_STOP): the tracer's wait reports that stop at once -- by the
+ * stop signal, as PTRACE_EVENT_STOP for a SEIZE -- before anything continues
+ * it. A SIGCONT then asks every SEIZE'd tracee for an EVENT_STOP of SIGTRAP
+ * (JOBCTL_TRAP_NOTIFY), taken at once by a LISTEN, else as the tracee goes
+ * on, ahead of the SIGCONT's own stop; a running one is asked the same. A
+ * tracer's resume lets the task run while its group stays stopped, and a
+ * detach before any SIGCONT leaves it stopped again, with nothing new for its
+ * parent's wait but a report it had not taken yet. An ATTACH's own SIGSTOP
+ * waits behind the stop it found, for a resume, unless a SIGCONT flushes it.
+ * The emulation attached a stopped process only once something continued it:
+ * no first stop, and the stops a SIGCONT asks for only of a listening
+ * tracee. */
+static pid_t g_ss_kid;
+static volatile sig_atomic_t g_ss_chld;
+static void ss_chld(int s) {
+    (void)s;
+    g_ss_chld = 1;
+}
+static void ss_alarm(int s) {
+    (void)s;
+    if (g_ss_kid > 0)
+        kill(g_ss_kid, SIGKILL);
+    _exit(1);
+}
+static void ss_nap(int ms) {
+    struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&t, &t) != 0 && errno == EINTR)
+        ;
+}
+static char ss_state(pid_t t) {
+    char p[64], b[512];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)t);
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return '?';
+    char c = '?';
+    if (fgets(b, sizeof b, f)) {
+        char *r = strrchr(b, ')');
+        if (r && r[1] && r[2])
+            c = r[2];
+    }
+    fclose(f);
+    return c;
+}
+static void ss_show(int st) {
+    if (WIFSTOPPED(st) && (st >> 16))
+        printf("  event %d sig %d\n", st >> 16, WSTOPSIG(st));
+    else {
+        printf("  ");
+        show(st);
+    }
+}
+static int ss_wait(pid_t pid, int *st) {
+    int r;
+    do
+        r = waitpid(pid, st, __WALL);
+    while (r < 0 && errno == EINTR);
+    return r;
+}
+
+/* seize: SEIZE, else ATTACH; sig: what the child stops itself with; take:
+ * its parent's wait takes that stop's report before the attach; cont: 0 no
+ * SIGCONT, 1 SIGCONT and LISTEN, 2 SIGCONT and CONT; detach: detach from the
+ * first stop instead. */
+static void ss_leg(const char *name, int seize, int sig, int take, int cont,
+                   int detach) {
+    printf("%s\n", name);
+    int go[2];
+    if (pipe(go) != 0)
+        exit(1);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0); /* not orphaned: a SIGTSTP stops it */
+        close(go[1]);
+        raise(sig);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int st;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    while (waitid(P_PID, pid, &si, WSTOPPED | WNOWAIT) < 0 && errno == EINTR)
+        ;
+    if (take)
+        while (waitpid(pid, &st, WUNTRACED) < 0 && errno == EINTR)
+            ;
+    g_ss_chld = 0;
+    long r = seize ? ptrace(PTRACE_SEIZE, pid, 0, (void *)(long)PTRACE_O_TRACESYSGOOD)
+                   : ptrace(PTRACE_ATTACH, pid, 0, 0);
+    if (r != 0) {
+        printf("  attach failed %d\n", errno);
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, 0);
+        return;
+    }
+    ss_wait(pid, &st);
+    ss_show(st);
+    ss_nap(50);
+    printf("  notified: %s\n", g_ss_chld ? "yes" : "no");
+    if (detach) {
+        printf("  detach: %s\n",
+               ptrace(PTRACE_DETACH, pid, 0, 0) == 0 ? "ok" : "failed");
+        char c = '?';
+        for (int i = 0; i < 100 && (c = ss_state(pid)) != 'T'; i++)
+            ss_nap(10);
+        printf("  state after detach: %c\n", c);
+        memset(&si, 0, sizeof si);
+        int w = waitid(P_PID, pid, &si, WSTOPPED | WNOHANG);
+        printf("  stop report: %s\n", w == 0 && si.si_pid == pid ? "there" : "none");
+        if (write(go[1], "g", 1) != 1)
+            printf("  go: failed\n");
+        close(go[1]);
+        kill(pid, SIGCONT);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+            ;
+        ss_show(st);
+        return;
+    }
+    if (write(go[1], "g", 1) != 1)
+        printf("  go: failed\n");
+    close(go[1]);
+    if (cont)
+        kill(pid, SIGCONT);
+    if (cont == 1)
+        printf("  listen: %s\n",
+               ptrace(PTRACE_LISTEN, pid, 0, 0) == 0 ? "ok" : "failed");
+    else
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    for (int n = 0; n < 8; n++) {
+        if (ss_wait(pid, &st) < 0)
+            break;
+        ss_show(st);
+        if (!WIFSTOPPED(st))
+            break;
+        ptrace(PTRACE_CONT, pid, 0, 0); /* every signal suppressed */
+    }
+}
+
+static int sc_seizestop(void) {
+    signal(SIGALRM, ss_alarm);
+    alarm(40);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = ss_chld;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, 0);
+    ss_leg("seize, report taken, SIGCONT, LISTEN", 1, SIGSTOP, 1, 1, 0);
+    ss_leg("seize, SIGTSTP report left, SIGCONT, CONT", 1, SIGTSTP, 0, 2, 0);
+    ss_leg("seize, no SIGCONT, CONT", 1, SIGSTOP, 1, 0, 0);
+    ss_leg("attach, report taken, SIGCONT, CONT", 0, SIGSTOP, 1, 2, 0);
+    ss_leg("attach, no SIGCONT, CONT", 0, SIGSTOP, 1, 0, 0);
+    ss_leg("seize, report taken, detach", 1, SIGSTOP, 1, 0, 1);
+    ss_leg("seize, report left, detach", 1, SIGSTOP, 0, 0, 1);
+    /* A running tracee: the SIGCONT's trap, then the SIGCONT's own stop. */
+    printf("seize running, SIGCONT\n");
+    int go[2];
+    if (pipe(go) != 0)
+        return 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int st;
+    if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0) {
+        printf("  seize failed %d\n", errno);
+        kill(pid, SIGKILL);
+        return 1;
+    }
+    kill(pid, SIGCONT);
+    for (int n = 0; n < 8; n++) {
+        if (ss_wait(pid, &st) < 0)
+            break;
+        ss_show(st);
+        if (!WIFSTOPPED(st))
+            break;
+        if (n == 1) {
+            if (write(go[1], "g", 1) != 1)
+                printf("  go: failed\n");
+            close(go[1]);
+        }
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    return 0;
+}
+
+/* Threads a tracee makes, followed (PTRACE_O_TRACECLONE): the creator's
+ * PTRACE_EVENT_CLONE, whose message is the new thread's tid; the thread's
+ * own first stop -- PTRACE_EVENT_STOP for a SEIZE'd tracer, SIGSTOP for an
+ * ATTACH'd one -- at which it holds clone's child return; under PTRACE_SYSCALL
+ * a first syscall stop that is an entry, the thread never having been in the
+ * clone; an exit of its own; and, for a thread its group's death ends, the
+ * status the kernel's do_group_exit gives it: an exit_group's code, a fatal
+ * signal's, or 0, for an exec. Each task's events are printed by its
+ * part (main, thread 1, thread 2: the order of the clone events), since the
+ * kernel interleaves them as the scheduler has it. The native tier followed
+ * no thread, and a non-child tracee ended by its group's exit was reported
+ * killed by SIGKILL. */
+#define CT_MAX 8
+static struct {
+    pid_t tid;
+    int stops, first_sys;
+    char log[600];
+} g_ct[CT_MAX];
+static pid_t g_ct_kids[CT_MAX];
+static int g_ct_nkids;
+static int g_ct_hold[2], g_ct_ready[2];
+
+static void *ct_quick(void *a) {
+    (void)a;
+    return 0;
+}
+
+static void *ct_hold(void *a) {
+    (void)a;
+    char c = 'r';
+    if (write(g_ct_ready[1], &c, 1) != 1)
+        return 0;
+    while (read(g_ct_hold[0], &c, 1) < 0 && errno == EINTR)
+        ;
+    return 0;
+}
+
+static int ct_slot(pid_t t) {
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid == t)
+            return i;
+    for (int i = 0; i < CT_MAX; i++)
+        if (!g_ct[i].tid) {
+            g_ct[i].tid = t;
+            return i;
+        }
+    return -1;
+}
+
+static void ct_line(int k, const char *line) {
+    size_t n = strlen(g_ct[k].log);
+    snprintf(g_ct[k].log + n, sizeof g_ct[k].log - n, "  %s\n", line);
+}
+
+static void ct_note(int k, const char *fmt, long a, long b) {
+    char line[96];
+    snprintf(line, sizeof line, fmt, a, b);
+    ct_line(k, line);
+}
+
+/* how: the end of the group -- 0 its main thread's exit_group(7), 1 a
+ * SIGTERM it takes, 2 an exec of `self` (which prints hello). */
+static void ct_leg(const char *name, int seize, int sys, int how,
+                   const char *self) {
+    printf("%s\n", name);
+    memset(g_ct, 0, sizeof g_ct);
+    g_ct_nkids = 0;
+    int go[2];
+    if (pipe(go) != 0 || pipe(g_ct_hold) != 0 || pipe(g_ct_ready) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        pthread_t a, b;
+        if (pthread_create(&a, 0, ct_quick, 0) != 0)
+            _exit(3);
+        pthread_join(a, 0);
+        if (pthread_create(&b, 0, ct_hold, 0) != 0)
+            _exit(4);
+        /* Once thread 2 runs -- past its first stop, which a SIGKILL
+         * would otherwise overtake -- an exit_group, with it in its read. */
+        while (read(g_ct_ready[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        if (how == 1)
+            raise(SIGTERM);
+        else if (how == 2)
+            execl(self, self, "hello", (char *)0);
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int st;
+    long opts = O_TRACECLONE | O_TRACESYSGOOD;
+    if (seize) {
+        if (ptrace(PTRACE_SEIZE, pid, 0, (void *)opts) != 0) {
+            printf("  seize failed %d\n", errno);
+            kill(pid, SIGKILL);
+            return;
+        }
+    } else {
+        if (ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
+            printf("  attach failed %d\n", errno);
+            kill(pid, SIGKILL);
+            return;
+        }
+        waitpid(pid, &st, __WALL);
+        ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)opts);
+        ptrace(PTRACE_CONT, pid, 0, 0);
+    }
+    if (write(go[1], "g", 1) != 1)
+        printf("  go: failed\n");
+    close(go[1]);
+    int req = sys ? PTRACE_SYSCALL : PTRACE_CONT;
+    for (;;) {
+        pid_t t = waitpid(-1, &st, __WALL);
+        if (t < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        int k = ct_slot(t);
+        if (k < 0)
+            break;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            ct_note(k, WIFEXITED(st) ? "exited %ld" : "killed by %ld",
+                    WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st), 0);
+            continue;
+        }
+        if (!WIFSTOPPED(st))
+            continue;
+        int sig = WSTOPSIG(st), ev = st >> 16;
+        if (sig == (SIGTRAP | 0x80)) {
+            /* A thread's first syscall stop: an entry. A kernel before 5.3
+             * has no PTRACE_GET_SYSCALL_INFO to say so, and the call's
+             * number does: the thread's registers are its creator's at the
+             * clone, so the one exit stop it could have before an entry --
+             * the clone's -- is at the clone's number (clone3's, 435, came
+             * with 5.3 too). */
+            if (t != pid && !g_ct[k].first_sys++) {
+                struct {
+                    unsigned char op;
+                    unsigned char pad[63];
+                } info;
+                memset(&info, 0, sizeof info);
+                long n = ptrace(PT_GET_SYSCALL_INFO, t, (void *)sizeof info,
+                                &info);
+                struct uregs r;
+                ct_line(k, n > 0 ? (info.op == PT_SYSCALL_INFO_ENTRY
+                                        ? "first syscall stop: entry"
+                                    : info.op == PT_SYSCALL_INFO_EXIT
+                                        ? "first syscall stop: exit"
+                                        : "first syscall stop: other")
+                           : getregs(t, &r) != 0
+                               ? "first syscall stop: unknown"
+                           : R_SYSNO(r) == NR_CLONE || R_SYSNO(r) == 435
+                               ? "first syscall stop: exit"
+                               : "first syscall stop: entry");
+            }
+            ptrace(req, t, 0, 0);
+            continue;
+        }
+        if (ev == 3 /* PTRACE_EVENT_CLONE */) {
+            unsigned long msg = 0;
+            ptrace(PTRACE_GETEVENTMSG, t, 0, &msg);
+            ct_note(k, "event clone", 0, 0);
+            if (g_ct_nkids < CT_MAX)
+                g_ct_kids[g_ct_nkids++] = (pid_t)msg;
+            ptrace(req, t, 0, 0);
+            continue;
+        }
+        if (ev)
+            ct_note(k, "event %ld sig %ld", ev, sig);
+        else
+            ct_note(k, "stop %ld", sig, 0);
+        if (!ev && sig == SIGTERM) {
+            ptrace(req, t, 0, (void *)(long)sig); /* delivered: the end */
+            continue;
+        }
+        if (t != pid && g_ct[k].stops++ == 0) {
+            struct uregs r;
+            if (getregs(t, &r) == 0)
+                ct_note(k, "clone's return here: %ld", R_RET(r), 0);
+            else
+                ct_note(k, "registers: unreadable %ld", errno, 0);
+        }
+        ptrace(req, t, 0, 0);
+    }
+    /* By part: the main thread, then the threads in the order the clone
+     * events named them; a task no event named is the emulation's own. */
+    int shown[CT_MAX] = {0};
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid == pid) {
+            printf(" main\n%s", g_ct[i].log);
+            shown[i] = 1;
+        }
+    for (int j = 0; j < g_ct_nkids; j++) {
+        printf(" thread %d%s\n", j + 1,
+               g_ct_kids[j] > 0 && g_ct_kids[j] != pid ? "" : " (no tid)");
+        for (int i = 0; i < CT_MAX; i++)
+            if (g_ct[i].tid && g_ct[i].tid == g_ct_kids[j] && !shown[i]) {
+                printf("%s", g_ct[i].log);
+                shown[i] = 1;
+            }
+    }
+    for (int i = 0; i < CT_MAX; i++)
+        if (g_ct[i].tid && !shown[i])
+            printf(" a task no event named\n%s", g_ct[i].log);
+    close(g_ct_hold[0]);
+    close(g_ct_hold[1]);
+    close(g_ct_ready[0]);
+    close(g_ct_ready[1]);
+}
+
+/* A SEIZE of a child blocked in a call leaves the call where it is: an
+ * attach is a stop, not a delivery, and no stop is asked for here. Three
+ * calls the filter lets through, made raw so that no libc wrapper turns them
+ * into another (Bionic's pause is an rt_sigsuspend, which is trapped): a
+ * ppoll and an epoll_pwait without a mask, and a nanosleep that asks for the
+ * time left. The child says on a pipe what its call came back with; the
+ * tracer looks a while after the SEIZE, then lets the sleep run out and
+ * kills the others. The kick the emulation attaches with cut every one of
+ * them short with EINTR: strace's own start (test_ptrace_seize) SEIZEs a
+ * child in pause() and kills it, and the child came out of the pause and
+ * exited 0 first ("unexpected wait status 0"). */
+static int sc_seizewait(void) {
+    static const char *legs[] = {"ppoll", "nanosleep", "epoll"};
+    for (int l = 0; l < 3; l++) {
+        int fds[2];
+        if (pipe(fds) != 0)
+            return 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(fds[0]);
+            long r;
+            if (l == 0) {
+                r = syscall(SYS_ppoll, NULL, 0, NULL, NULL, 8);
+            } else if (l == 1) {
+                struct timespec ts = {0, 400000000}, rem;
+                r = syscall(SYS_nanosleep, &ts, &rem);
+            } else {
+                int ep = epoll_create1(0);
+                struct epoll_event ev;
+                r = syscall(SYS_epoll_pwait, ep, &ev, 1, -1, NULL, 8);
+            }
+            char b[64];
+            int n = snprintf(b, sizeof b, "%s %s", legs[l],
+                             r == 0 ? "done" : errno == EINTR ? "EINTR" : "failed");
+            ssize_t ignore = write(fds[1], b, (size_t)n);
+            (void)ignore;
+            _exit(0);
+        }
+        close(fds[1]);
+        usleep(100000); /* in its call by now */
+        if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0) {
+            printf("%s: seize failed %d\n", legs[l], errno);
+            kill(pid, SIGKILL);
+            int st;
+            wait_for(pid, &st);
+            return 1;
+        }
+        usleep(100000);
+        int fl = fcntl(fds[0], F_GETFL);
+        fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+        char b[64];
+        ssize_t n = read(fds[0], b, sizeof b - 1);
+        printf("%s: %s\n", legs[l], n > 0 ? "came out" : "still in its call");
+        if (l == 1) {
+            fcntl(fds[0], F_SETFL, fl);
+            if (n <= 0)
+                n = read(fds[0], b, sizeof b - 1);
+            b[n > 0 ? n : 0] = 0;
+            printf("%s\n", b);
+        } else {
+            kill(pid, SIGKILL);
+        }
+        int st;
+        wait_for(pid, &st);
+        show(st);
+        close(fds[0]);
+    }
+    return 0;
+}
+
+static int sc_clonethr(const char *self) {
+    signal(SIGALRM, ss_alarm);
+    alarm(40);
+    ct_leg("seize, TRACECLONE, exit_group", 1, 0, 0, self);
+    ct_leg("attach, TRACECLONE, exit_group", 0, 0, 0, self);
+    ct_leg("seize, TRACECLONE, PTRACE_SYSCALL, exit_group", 1, 1, 0, self);
+    ct_leg("seize, TRACECLONE, SIGTERM", 1, 0, 1, self);
+    ct_leg("seize, TRACECLONE, exec", 1, 0, 2, self);
+    return 0;
+}
+
+/* A tracee that is one thread of a process, SEIZE'd by its tid, ended by
+ * its group's death, which another thread makes: an exit_group, a fatal
+ * signal it takes, an exec. The kernel's do_group_exit ends it with the
+ * group's status -- the exit_group's code, the signal, or 0 for an exec --
+ * and its tracer's wait reports that. The native tier reported it killed by
+ * SIGKILL, the one status nobody had published, and an exit_group of a
+ * thread nobody traced did not come to it at all. */
+static int g_ge_tid[2];
+
+static void *ge_thr(void *a) {
+    (void)a;
+    int tid = (int)syscall(SYS_gettid);
+    if (write(g_ge_tid[1], &tid, sizeof tid) != sizeof tid)
+        return 0;
+    for (;;)
+        pause();
+}
+
+static void ge_leg(const char *name, int how, const char *self) {
+    printf("%s\n", name);
+    int go[2];
+    if (pipe(go) != 0 || pipe(g_ge_tid) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        pthread_t b;
+        if (pthread_create(&b, 0, ge_thr, 0) != 0)
+            _exit(4);
+        char c;
+        while (read(go[0], &c, 1) < 0 && errno == EINTR)
+            ;
+        if (how == 1)
+            raise(SIGTERM);
+        else if (how == 2) {
+            /* Its hello would race the tracer's lines: not shown. */
+            int nul = open("/dev/null", O_WRONLY);
+            if (nul >= 0)
+                dup2(nul, 1);
+            execl(self, self, "hello", (char *)0);
+        }
+        _exit(7);
+    }
+    g_ss_kid = pid;
+    close(go[0]);
+    int tid = 0;
+    while (read(g_ge_tid[0], &tid, sizeof tid) < 0 && errno == EINTR)
+        ;
+    if (tid <= 0 || ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+        printf("  seize failed %d\n", errno);
+        kill(pid, SIGKILL);
+        return;
+    }
+    if (write(go[1], "g", 1) != 1)
+        printf("  go: failed\n");
+    close(go[1]);
+    int st;
+    for (;;) {
+        pid_t t = waitpid(tid, &st, __WALL);
+        if (t < 0) {
+            if (errno == EINTR)
+                continue;
+            printf("  wait: errno %d\n", errno);
+            break;
+        }
+        if (WIFEXITED(st)) {
+            printf("  thread exited %d\n", WEXITSTATUS(st));
+            break;
+        }
+        if (WIFSIGNALED(st)) {
+            printf("  thread killed by %d\n", WTERMSIG(st));
+            break;
+        }
+        printf("  thread stop %d event %d\n", WSTOPSIG(st), st >> 16);
+        ptrace(PTRACE_CONT, tid, 0, 0);
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFEXITED(st))
+        printf("  process exited %d\n", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st))
+        printf("  process killed by %d\n", WTERMSIG(st));
+    close(g_ge_tid[0]);
+    close(g_ge_tid[1]);
+}
+
+static int sc_groupexit(const char *self) {
+    signal(SIGALRM, ss_alarm);
+    alarm(40);
+    ge_leg("another thread's exit_group", 0, self);
+    ge_leg("a SIGTERM another thread takes", 1, self);
+    ge_leg("another thread's exec", 2, self);
     return 0;
 }
 
@@ -2900,10 +3708,22 @@ int main(int argc, char **argv) {
         return sc_waitrestart();
     if (!strcmp(s, "jobctl"))
         return sc_jobctl();
+    if (!strcmp(s, "seizestop"))
+        return sc_seizestop();
+    if (!strcmp(s, "seizewait"))
+        return sc_seizewait();
+    if (!strcmp(s, "clonethr"))
+        return sc_clonethr(argc > 2 ? argv[2] : argv[0]);
+    if (!strcmp(s, "groupexit"))
+        return sc_groupexit(argc > 2 ? argv[2] : argv[0]);
     if (!strcmp(s, "threadafter"))
         return sc_threadafter();
     if (!strcmp(s, "forkafter"))
         return sc_forkafter();
+    if (!strcmp(s, "stopdeath"))
+        return sc_stopdeath();
+    if (!strcmp(s, "entrysig"))
+        return sc_entrysig(argv[0]);
     if (!strcmp(s, "spinafter"))
         return sc_spinafter(argc > 2 ? argv[2] : argv[0]);
     fprintf(stderr, "unknown scenario %s\n", s);

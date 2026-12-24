@@ -176,10 +176,13 @@ unfiltered:
   child does `execve("/proc/self/fd/N")`, then the shebang interpreter
   re-opens the same path to read it. Both are served from the fd itself when
   the host refuses the path form: exec loads via `pread`/`dup` (never moving
-  the guest's offset), and an `O_RDONLY` open of a memfd path returns a
-  sealed snapshot of its contents (details in
+  the guest's offset), and an open of a memfd's link, in any mode, is a host
+  `dup` whose open-file description -- mode, flags, position, handed along
+  over `SCM_RIGHTS` -- the emulator keeps itself (`sys_ofd.c`; details in
   [syscalls.md](syscalls.md)). Without this, `apk upgrade` of `apk-tools`
-  itself fails its busybox trigger with `execve: No such file or directory`.
+  itself fails its busybox trigger with `execve: No such file or directory`;
+  with the read-only sealed copy it used to be, a write through the reopen,
+  or a read of what the original wrote after, told the copy from the file.
 
   *Every* step of the exec has to make that turn, including the one that
   decides whether the guest may execute the image at all. `exec_perm_check`
@@ -206,6 +209,9 @@ unfiltered:
   the `c_cflag` rate, or a per-terminal record of an arbitrary one), and the
   first refusal is remembered so the policy is not asked again. See
   `docs/arm64emu/chroot/syscalls.md`; `ARM64EMU_TERMIOS2_FORCE_DENY` forces the tier anywhere.
+  Android 8's policy refuses the classic `TCSETSF` as well (`tcsetattr` with
+  `TCSAFLUSH`, a password prompt's), which is answered from `TCFLSH` and
+  `TCSETSW` (`ARM64EMU_TCSETSF_FORCE_DENY`).
 
 * **`TIOCGSID`** (`tcgetsid(3)`) is denied on a pty slave and on a pipe, and
   allowed on the ptmx master: `EACCES` where a kernel answers the session or
@@ -276,6 +282,18 @@ unfiltered:
   paid on a host that simply allows it. `ARM64EMU_MEMFD_CHMOD_FORCE_DENY` forces the
   tier anywhere, and `tests/arm64emu/chroot/fixtures/ownfdexec.c`'s fourth leg is what it is
   for.
+
+* **Locks on a memfd** are refused by the same policy, every one of them:
+  `F_SETLK`, `F_OFD_SETLK` and `flock`, a read lock or a write one, are
+  EACCES where a kernel grants them (a Zenfone 10, a Pixel 5 and a Galaxy S7
+  alike; a regular file of the app's locks fine). The emulator hands a
+  guest's lock on a memfd to the host and passes that answer on -- a known
+  difference, not emulated. A memfd of the fallback tier is a file, and
+  locks. A sealable memfd on a host without `F_SEAL_FUTURE_WRITE` (the S7's,
+  the Pixel's) used to be one of the tier's too; it is a kernel memfd now,
+  the seal emulated instead, so its locks are refused as well.
+  `tests/arm64emu/chroot/fixtures/mfdlock.c`, a lock that is taken, is
+  skipped where the host refuses one (the `memfd-lock` probe).
 
 * **The host's own /proc is older than the kernel the guest is told about.**
   A device on 3.1 has no `start_data`..`exit_code` in `/proc/<pid>/stat`
@@ -483,9 +501,13 @@ hardcoded a `/tmp` the device has none of:
   for a writable directory and falls back to the working directory the way
   `c/execperm` does — it prints no paths, only what each resolution reached,
   so a recorded answer stays valid either way, and the row keeps running on
-  the devices. The seccomp row re-runs `c/statx`, which is `SAME-HOST-ONLY`
-  for the same reason, so it skips with that named; the keyring leg beside it
-  needs no oracle and still runs.
+  the devices. It names that directory by its absolute path, as `c/cwdinode`
+  does (below): its `cwd_*` rows chdir into the tree, and from there a
+  relative base named nothing — the directory they remove stayed, they asked
+  about one that still existed, and each run left its tree behind. The
+  seccomp row re-runs `c/statx`, which is `SAME-HOST-ONLY` for the same
+  reason, so it skips with that named; the keyring leg beside it needs no
+  oracle and still runs.
 
 A second round, on the arm64 rig (kernel 5.15, SELinux `untrusted_app`)
 replaying a pack recorded on a 6.17 box, reported fourteen more rows — and
@@ -547,11 +569,115 @@ has both a `/tmp` and a `/` the app may open.
   unchanged. One control ioctl at the top now answers whether the host takes
   these at all, and the fixture prints its `SKIP:` line when it does not.
 * **`setgid` and `setuid` are trapped by the app seccomp filter** (host
-  syscalls 144 and 146 on arm64 — the emulator's SIGSYS net turns them back
-  into `ENOSYS`, and says so on stderr). A guest there cannot change its ids
-  whatever the emulator does, so `ptrace/setxid` — whose tracee drops its own
-  ids to prove the watchdog answers `SIGSETXID` — has nothing to check, and
-  carries a `NEEDS-HOST-SYSCALL: set-ids` marker.
+  syscalls 144 and 146 on arm64), like every other uid and gid setter but
+  `setresuid`. A guest there cannot change its ids whatever the emulator does,
+  so `ptrace/setxid` — whose tracee drops its own ids to prove the watchdog
+  answers `SIGSETXID` — carries a `NEEDS-HOST-SYSCALL: set-ids` marker. What
+  the guest is told is the kernel's answer all the same: a call the host
+  refuses is judged by the kernel's rules over the process's real ids
+  (`sys_proc.c`, `host_setid`), so `setgid(getgid())` is 0 and a change is
+  `EPERM`. Both were `ENOSYS`, with a notice on stderr for every busybox
+  applet, which drops a set-id bit it may have been started with.
+
+A third round, on a Galaxy S7 (Android 8.0, kernel 3.18) replaying a pack,
+added six more facts about the replaying host:
+
+* **Bionic leaves a closed standard descriptor closed.** Android 14's and
+  15's open `/dev/null` at one before `main`, the emulator's own process
+  included, so `noticefd`'s guest, started with fd 2 closed, gets the file
+  it opens at fd 3 there and at fd 2 on Android 8. The row asks a host
+  program, which has the emulator's libc, instead of taking any Android
+  to do it.
+* **3.18 prints an abstract name's NUL padding as it is.** A Samsung service
+  binds `@knoxVpnFdTransfer` padded with NULs, and `/proc/net/unix` carries
+  the raw bytes; `absprobe` searched the listing as a string and stopped at
+  the first of them whenever that line came before its own. It searches the
+  buffer whole.
+* **The hard descriptor limit is 4096.** `fixtures/heldfd` raised its soft
+  limit as far as the hard one allowed, which is the one case the emulator
+  stays a descriptor tighter than a kernel (`syscalls.md`: the hard limit is
+  not the emulator's to raise, and its own descriptors live above the
+  guest's). It stops 16 numbers short of the ceiling.
+* **There is no `/bin`.** The seccomp-mimic gate proved its wrapper by
+  running `/bin/true` under it, so every row behind the gate skipped there,
+  naming a seccomp it had. It runs the `true` the host's `PATH` finds.
+* **Termux's umask is 0077** (the Pixel's too). `l2s_proot.sh` lays down two
+  plain files the differential `.expect` lists at `644`; it now gives them
+  that mode itself.
+* **An app may not `link()`** — on every Android, but this was the first
+  device the suite's Alpine was provisioned on rather than copied to. `apk`
+  hard-links the names a package ships twice (`etc/terminfo/v/vt220` is
+  `vt200`'s), and refused, that name was missing and `apk` counted an
+  error. `setup_env.sh` runs it under proot's own `--link2symlink` where the
+  host refuses the call, and then turns each name of proot's groups into a
+  copy of its data: the suite's guests run without `--link2symlink` and would
+  find proot's links dangling.
+
+### What an older kernel answers
+
+Three answers are the host kernel's to give, asked by a probe or by the fixture
+itself outside what it tests, and never read off a version number:
+
+* `open("/", O_CREAT|O_EXCL)`, and any directory named with a final `.` or
+  `..`, is `EISDIR` on 3.18 and 4.19 and `EEXIST` later (`rootcreat` by the
+  probe `root-excl-exists`, `roname`).
+* 3.18 and 4.19 judge `utimensat`'s times before they look for the file. The
+  emulator looks first whatever the host does; the native tier hands the call
+  to the host's kernel, so `roname` asks which of the two it runs on.
+* A 4.19 Android kernel has `pidfd_open` backported and neither
+  `waitid(P_PIDFD)`, `pidfd_getfd` nor `PIDFD_NONBLOCK`. The emulator serves
+  all three where the host refuses them (`ARM64EMU_PIDFD_FORCE_OLD` drives the
+  same path from a newer host), and the `pidfd` probe asks only for
+  `pidfd_open` and the `Pid:` its descriptor's fdinfo shows, which the
+  emulator reads it by. The native tier hands the calls to the host's kernel,
+  which answers them as it does.
+
+### What the emulator answers for a 3.18 kernel
+
+The Galaxy S7's replay left seven rows failing in both of the emulator's
+engines for one reason: its 3.18 kernel answered, and the emulator passed the
+answer on to a guest it had told it runs on a 6.x one. Each is now answered as
+the later kernel does, by what the host is found to do (a probe at startup or
+at first use, never a version number) and with a knob that forces the same
+path on any host:
+
+* **`F_SEAL_FUTURE_WRITE`** (5.1), which the host refuses, is kept by the
+  emulator for the host's memfd, in the registry where every process the
+  memfd reaches asks about it (`memfd_seals`, `mfdfuture`,
+  `ARM64EMU_MEMFD_FUTURE_WRITE_FORCE_OLD`). It used to make every sealable
+  memfd the emulator's file tier, whose registry ran out at the 256th. `readahead` of a regular file
+  the host cannot read ahead (shmem, before 5.x) is the no-op advice a later
+  kernel makes of it (`mfdsync`).
+* **`FICLONE`** before 4.5 is btrfs's own ioctl, and every other file answers
+  `ENOTTY`; the emulator gives the later VFS's answer in its order — `EBADF`
+  for a source that is not open (asked before the host, which Android's
+  policy refuses an ioctl with `EACCES` first), `EXDEV`, `EISDIR`, `EINVAL`,
+  `EBADF` for the modes, then `EOPNOTSUPP` (`reflinkobj`).
+* **`copy_file_range` of a file over itself** is made by a 4.19 kernel,
+  whose checks predate 5.3's `generic_copy_file_checks`; the emulator refuses
+  it `EINVAL` as a later kernel does, once the copy is cut at the source's end
+  (`cfr_overlaps`; `mfdreopenv2`'s `same=`, a copy through one description).
+  3.18 has neither `copy_file_range` nor `preadv2`, and the rows that need
+  them skip there (`hostenv.sh`'s `copy-file-range` and `preadv2`).
+* **`F_GETOWN_EX`** of a descriptor whose owner was never set reads
+  `{F_OWNER_PID, 0}` on 3.18 and `{F_OWNER_TID, 0}` from 4.19 on; the two
+  types are swapped where the pid is 0, both ways (`peerpid`).
+* **A queued siginfo with a code that is not negative** — a seccomp-dressed
+  `SIGSYS`, code 1 — is copied out before 4.16 as a kill's, its pid and uid
+  alone, so its handler read `si_syscall` 0; it goes through the receiver's
+  registry inbox there (`sigsysqueue`, `ARM64EMU_SIGQUEUE_FORCE_INBOX`).
+* **Removing a name** from a process's own `/proc` directories is `EPERM`
+  from 4.19 on and `EACCES` on 3.18 (elsewhere in `/proc` both say `EACCES`;
+  measured on 3.18, 4.19, 5.15 and 7.0); the emulator tells it as `EPERM`
+  (`proclink`).
+* **A zombie** is hidden from its own parent by a hidepid `/proc` before 4.10,
+  which lets nobody without `CAP_SYS_PTRACE` at a task with no mm. The
+  emulator serves its `/proc/<pid>` in the host's place: the directories, its
+  entry in the `/proc` listing, and the `status`, `stat` and `statm` that `ps`
+  reads, from what its registry slot keeps and what the host still answers
+  (`zombieproc`, `ARM64EMU_PROCFS_FORCE_HIDDEN_ZOMBIE`). What nobody but the
+  host knows of one — its fault and switch counts, the CPU it last ran on —
+  reads 0, and `cd` into it stays `ENOENT`.
 
 ### Scratch files: `$TMPDIR` first, `/tmp` after it
 
@@ -602,8 +728,18 @@ tries a real hardlink in the scratch directory once (`ARM64EMU_HOST_HARDLINK`), 
 `--link2symlink` block names that refusal where it is what stops the rows, and
 the three sources carry a `NEEDS-HOST-LINK` marker so the C loop's own rows
 skip with `host denies: link(2)`, beside the `NEEDS-HOST-READ` and
-`NEEDS-HOST-IOCTL` facts it asks for in the same place. They are the only
-three tests that make a real hardlink.
+`NEEDS-HOST-IOCTL` facts it asks for in the same place. `c/nameorder`, which
+asks link(2) about its two names, carries it as well, and the native suite's
+m26 leaves out the `-l` legs of the two tests there that make hard links.
+
+The C tests of names (`closednum`, `dotlast`, `lastname`, `mapname`,
+`nameorder`, `slashcreate`, `sunname`, `wayto`) make their files under a
+directory of their own and print none of its name, so they carry
+`WANTS-SCRATCH` too: the C loop hands their static row, whose rootfs is `/`,
+the directory on both sides. The dynamic row has the glibc rootfs's own
+`/tmp`. Three fixtures that named `/tmp` themselves (`shebangdepth`,
+`elfinterp`, `recvname0`) take it as well. All of them failed at their first
+file on a device that has no `/tmp`.
 
 The proot-group rows (`tests/arm64emu/chroot/l2s_proot.sh`, sourced by `run_tests.sh`) need no
 oracle: the same guest program is run over real hardlinks on a real kernel once
@@ -614,6 +750,9 @@ the canary files they leave outside the rootfs. They run wherever the scheme is
 compiled in — the android-sim build (which `make test-arm64emu-chroot-android-sim` tells with
 `ARM64EMU_L2S_BUILD=1`) or an Android host — and are skipped under any other
 emulator, where those layouts are plain symlinks and there is nothing to ask.
+A pack's recording run is such an emulator, so it skips the rows too, but it
+builds their two guests all the same: the pack carries every guest the
+recording built, and a phone replaying it runs the rows.
 
 A binary the pack shipped counts as missing once it stops matching the
 checksum the pack recorded for it (`build/cache/arm64emu/chroot/recorded/BINSUMS`). That
